@@ -194,17 +194,31 @@ class HttpToolAdapter:
             )
         return results
 
-    def tool_response_sanitize(self, text: str, source: str, reference_only: bool = True) -> str:
+    def tool_response_sanitize(
+        self,
+        text: str,
+        source: str,
+        reference_only: bool = True,
+        max_chars: int | None = None,
+        strip_html_tags: bool = True,
+    ) -> str:
         raw = str(text or "")
-        cleaned = re.sub(r"<[^>]+>", " ", raw)
-        cleaned = html.unescape(cleaned)
+        if strip_html_tags:
+            cleaned = re.sub(r"<[^>]+>", " ", raw)
+            cleaned = html.unescape(cleaned)
+        else:
+            cleaned = raw
         cleaned = re.sub(r"[ \t]+", " ", cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
         cleaned = self.privacy_service.guard_for_llm(cleaned)
 
-        max_chars = int(self._cfg().get("tool_snippet_chars", 600))
-        if max_chars > 0 and len(cleaned) > max_chars:
-            cleaned = cleaned[:max_chars] + "\n...[工具结果已截断]..."
+        effective_max_chars = (
+            int(max_chars)
+            if max_chars is not None
+            else int(self._cfg().get("tool_snippet_chars", 2400))
+        )
+        if effective_max_chars > 0 and len(cleaned) > effective_max_chars:
+            cleaned = cleaned[:effective_max_chars] + "\n...[工具结果已截断]..."
 
         untrusted_lines = []
         if cleaned:

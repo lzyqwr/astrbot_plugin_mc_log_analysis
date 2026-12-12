@@ -34,8 +34,9 @@ DEFAULT_CONFIG = {
     "tool_timeout_sec": 120,
     "tool_retry_limit": 1,
     "api_retry_limit": 1,
-    "tool_snippet_chars": 600,
+    "tool_snippet_chars": 2400,
     "read_archive_file_limit": 1,
+    "enable_self_verification": True,
     "analyze_llm_timeout_sec": 240,
     "html_render_timeout_sec": 30,
     "file_download_timeout_sec": 30,
@@ -174,8 +175,9 @@ def load_plugin_config(raw_config: Any) -> PluginConfig:
     cfg["tool_timeout_sec"] = max(2, int(cfg["tool_timeout_sec"]))
     cfg["tool_retry_limit"] = max(0, int(cfg["tool_retry_limit"]))
     cfg["api_retry_limit"] = max(0, int(cfg.get("api_retry_limit", 1)))
-    cfg["tool_snippet_chars"] = max(200, int(cfg.get("tool_snippet_chars", 600)))
+    cfg["tool_snippet_chars"] = max(200, int(cfg.get("tool_snippet_chars", 2400)))
     cfg["read_archive_file_limit"] = max(0, int(cfg.get("read_archive_file_limit", 1)))
+    cfg["enable_self_verification"] = bool(cfg.get("enable_self_verification", True))
     cfg["analyze_llm_timeout_sec"] = max(5, int(cfg["analyze_llm_timeout_sec"]))
     cfg["html_render_timeout_sec"] = max(5, int(cfg["html_render_timeout_sec"]))
     cfg["file_download_timeout_sec"] = max(5, int(cfg["file_download_timeout_sec"]))

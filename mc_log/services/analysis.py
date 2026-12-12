@@ -258,6 +258,10 @@ class AnalysisService:
             if not found_section:
                 continue
             if self.looks_like_extra_heading(line):
+                # Never allow an accidental colon-terminated line or subheading to wipe out an empty 核心问题 body
+                if current == "核心问题" and not any(x.strip() for x in sections["核心问题"]):
+                    sections[current].append(line)
+                    continue
                 current = None
                 continue
             if current:
@@ -279,6 +283,54 @@ class AnalysisService:
         normalized = "\n".join(blocks).strip()
         return normalized or raw
 
+    def parse_analyze_sections(self, text: str) -> dict[str, list[str]]:
+        sections: dict[str, list[str]] = {title: [] for title in ANALYZE_SECTION_ORDER}
+        raw = str(text or "").strip()
+        if not raw:
+            return sections
+        current: str | None = None
+        for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            if line.strip().startswith("```"):
+                continue
+            matched = self.match_analyze_section_heading(line)
+            if matched:
+                current, inline_content = matched
+                if inline_content:
+                    sections[current].append(inline_content)
+                continue
+            if current and line.strip():
+                if "网络搜索" in line and "仅供参考" in line:
+                    continue
+                sections[current].append(line.strip())
+        return sections
+
+    def validate_refined_report(self, draft_report: str, refined_report: str) -> tuple[bool, str]:
+        if not refined_report.startswith("核心问题："):
+            return False, "missing_core_heading"
+        draft_sections = self.parse_analyze_sections(draft_report)
+        refined_sections = self.parse_analyze_sections(refined_report)
+        if not refined_sections["核心问题"]:
+            return False, "empty_core"
+        for title in ("关键证据", "解决步骤", "补充确认"):
+            if draft_sections[title] and not refined_sections[title]:
+                return False, f"missing_section:{title}"
+        id_re = re.compile(r"(?<![A-Za-z0-9_])E([1-9]\d*)(?![A-Za-z0-9_])")
+        refined_defined = set(id_re.findall("\n".join(refined_sections["关键证据"])))
+        refined_cited = set(id_re.findall("\n".join(refined_sections["解决步骤"])))
+        draft_defined = set(id_re.findall("\n".join(draft_sections["关键证据"])))
+        draft_cited = set(id_re.findall("\n".join(draft_sections["解决步骤"])))
+        if refined_cited and not refined_defined:
+            return False, "unanchored_evidence_refs"
+        if draft_defined and draft_cited and not refined_defined:
+            return False, "dropped_evidence_labels"
+        draft_dangling = draft_cited - draft_defined
+        refined_dangling = refined_cited - refined_defined
+        new_dangling = refined_dangling - draft_dangling
+        if new_dangling:
+            ids = ",".join(f"E{item}" for item in sorted(new_dangling, key=int))
+            return False, f"dangling_evidence_refs:{ids}"
+        return True, ""
+
     async def analyze_with_llm(
         self,
         event,
@@ -291,6 +343,8 @@ class AnalysisService:
         deadline: float | None = None,
     ) -> str | None:
         toolset = self.tool_registry.build_toolset(["search_mc_sites", "read_archive_file", "check_mod_fix_status"])
+        if hasattr(self.runtime, "set_active_primary_content"):
+            self.runtime.set_active_primary_content(event, content)
         system_prompt = self.prompt_manager.get_prompt("analyze_system")
         analyze_user_tpl = self.prompt_manager.get_prompt("analyze_user")
         if not system_prompt or not analyze_user_tpl:
@@ -417,6 +471,20 @@ class AnalysisService:
                 if normalized_text != text:
                     logger.info(f"[mc_log][{run_id}] 最终分析输出已按固定结构裁剪: before={len(text)}, after={len(normalized_text)}")
                     text = normalized_text
+                if (
+                    self._cfg().get("enable_self_verification", True)
+                    and text.startswith("核心问题：")
+                    and self.runtime.time_left(deadline) > 10.0
+                ):
+                    text = await self._self_verify_report(
+                        event=event,
+                        source_name=source_name,
+                        content=content,
+                        draft_report=text,
+                        analyze_provider_id=analyze_provider_id,
+                        run_id=run_id,
+                        deadline=deadline,
+                    )
                 logger.info(f"[mc_log][{run_id}] 最终分析返回: chars={len(text)}")
                 if tool_failed:
                     logger.info(f"[mc_log][{run_id}] 工具失败降级原因: {tool_failure_reason}")
@@ -429,3 +497,107 @@ class AnalysisService:
         except Exception as exc:
             logger.error(f"[mc_log][{run_id}] 最终分析LLM异常: {exc}", exc_info=True)
         return None
+
+    async def _self_verify_report(
+        self,
+        event,
+        source_name: str,
+        content: str,
+        draft_report: str,
+        analyze_provider_id: str,
+        run_id: str = "",
+        deadline: float | None = None,
+    ) -> str:
+        """Pass-2 evidence-grounding audit using the same LLM to catch over-claims and tool-output misses."""
+        had_network_notice = NETWORK_SEARCH_NOTICE in draft_report
+        excerpts = (
+            self.runtime.get_archive_tool_excerpts(event)
+            if hasattr(self.runtime, "get_archive_tool_excerpts")
+            else []
+        )
+        auto_linked_files = re.findall(
+            r"---\s*\[归档联动补充:\s*([^\]]+?)\s+前置核心报错\]\s*---",
+            content,
+        )
+        extra_blocks = []
+        evidence_was_truncated = False
+        for fname, snippet in excerpts:
+            if "...[中间内容已省略" in snippet:
+                evidence_was_truncated = True
+            extra_blocks.append(f"--- [已读取附加归档文件: {fname}] ---\n{snippet}")
+        if len(content) > 80000:
+            evidence_was_truncated = True
+            evidence_blob = (
+                content[:45000].rstrip()
+                + "\n\n...[中间内容已省略，以下保留尾部系统详情与后续异常]...\n\n"
+                + content[-35000:].lstrip()
+            )
+        else:
+            evidence_blob = content
+        if extra_blocks:
+            evidence_blob = evidence_blob + "\n\n" + "\n\n".join(extra_blocks)
+
+        verify_system = (
+            "你是 Minecraft 崩溃诊断严格审校员。请对照原始提取日志与（如有）已读取的附加归档内容，审校并修订初稿报告，消除超证据断言、漏读与自相矛盾。\n"
+            "必须逐条检查并修正：\n"
+            "1. 反超证据断言与忠实引用：删除或收敛一切日志未直接证明的因果断定（包括把原生/图形/OOM/缺类崩溃硬定为单一模组第一责任、无直接证据断定堆内存上限挤压非堆内存、把非致命网络/资源警告写成崩溃根因、把相邻日志行直接等同于已证实元凶、或断定缺失类必然源于文件未安装而非版本/兼容冲突）；若原文报错明确给出并列可能（如 `A or B`）或原生栈在 `jvm.dll` 下方还包含 `ucrtbase.dll`/`KERNEL32.DLL`/`ntdll.dll` 等系统 DLL 帧，必须如实完整保留，严禁擅自简化为单一情形或写“Native frames 全为 jvm.dll”；提取文本中形如 `...[提取器已折叠/已省略/已截断]...` 的标记是提取器压缩所致，绝不可误称为“原始日志未记录/未知”；涉及语法/URI 报错且带位置索引（如 `at index N`）时，严格对应实际非法字符，不得无依据断言中文或空格非法；无法证实的成因须标为“待核实可能”或将核心问题标为 `UNCERTAIN`。\n"
+            "2. 反漏读与证据来源核对：严格核对主日志与已读取的附加归档内容（含显卡/驱动、模组具体版本、启动器窗口状态与进程返回值/退出码、前置已安装与缺前置矛盾等），若日志已明确提供则必须如实写入，并删除“补充确认”中重复索要或“日志未提供”的说法；注意区分启动器历史旧会话日志与当前崩溃实例；若本次并未读取任何附加归档文件，严禁在报告中出现“从附加归档确认/已核对附加归档”等虚假来源表述。\n"
+            "3. 区分阻断项与步骤优先级：仅在模组加载/依赖校验阶段明确导致启动中止的才可称为“阻断项”；若某错误发生后游戏/加载流程仍继续向后运行，只属于独立前期非致命异常，不得称其为独立阻断项。严禁仅凭模组 jar 文件名中含 `neoforge`/`fabric` 字样就断定存在跨加载器不兼容。解决步骤必须按证据强度与影响面排序：直接出现在崩溃堆栈/注册表校验中的致命异常与 Mixin、核心基础组件与加载器核查永远排在首位，次要单模组附带警告或无直接异常支撑的环境猜想不可排在前面。\n"
+            "4. 证据编号、参数与高风险严谨性：`解决步骤` 中引用的所有 `E?` 编号必须全部在 `关键证据`（最多4条）中真实存在，禁止引用不存在的 E5/E6；严禁把启动器 `<版本名>.json` 元数据清单当成崩溃报告；涉及删除/清除实体、区块或修改存档的步骤必须明确要求先备份存档；若建议切换 Java 版本对照测试，须提醒同步检查当前 JVM 参数是否含仅限新版 Java 的专有开关；多依赖约束须保留完整推荐版本及所有独立阻断项；若日志同时存在独立的早期异常与后期原生崩溃，须分别客观说明，不强行串联因果。\n"
+            "5. 严格保持 4 段固定输出结构（`核心问题：`、`关键证据：`、`解决步骤：`、`补充确认：`），不要使用 `#`、代码块或额外说明；四个段落均不可留空（若确实无需补充确认，可在 `补充确认：` 下写“无”）；每条步骤保留依据（E?）、可逆性、风险等级和端区分。若初稿已准确无误，可直接输出精炼一致的最终版本。"
+        )
+        if extra_blocks and auto_linked_files:
+            evidence_header = (
+                f"【主日志（含自动联动归档文件: {', '.join(auto_linked_files)}）与已读取附加归档证据】"
+            )
+        elif auto_linked_files:
+            evidence_header = (
+                f"【主日志与归档自动联动补充证据（已自动联动读取: {', '.join(auto_linked_files)}）】"
+            )
+        elif extra_blocks:
+            evidence_header = "【主日志与已读取附加归档证据】"
+        else:
+            evidence_header = (
+                "【主日志提取证据（本次未读取任何附加归档文件，严禁在报告中声称读取或核对了附加归档）】"
+            )
+        trunc_note = (
+            "（注：下方标有「中间内容已省略」的区段在初稿分析时完整可见，不得仅因审校视图省略而误删初稿已准确引用的证据。）\n"
+            if evidence_was_truncated
+            else ""
+        )
+        verify_prompt = (
+            f"主日志文件：`{source_name}`\n\n"
+            f"【初稿报告】\n{draft_report}\n\n"
+            f"{evidence_header}\n{trunc_note}{evidence_blob}"
+        )
+        try:
+            timeout_sec = min(90.0, max(10.0, self.runtime.time_left(deadline) - 2.0))
+            verify_resp = await asyncio.wait_for(
+                self.context.llm_generate(
+                    chat_provider_id=analyze_provider_id,
+                    system_prompt=verify_system,
+                    prompt=verify_prompt,
+                ),
+                timeout=timeout_sec,
+            )
+            await self._record_token_usage(verify_resp, event, "analysis_verify")
+            refined_raw, _ = self.extract_llm_text_with_diag(verify_resp)
+            refined_raw = refined_raw.strip()
+            if not refined_raw:
+                return draft_report
+            refined = self.normalize_analyze_output(refined_raw)
+            is_valid, reject_reason = self.validate_refined_report(draft_report, refined)
+            if not is_valid:
+                logger.warning(
+                    f"[mc_log][{run_id}] 自审校输出未通过完整性校验({reject_reason})，保留初稿"
+                )
+                return draft_report
+            if had_network_notice and NETWORK_SEARCH_NOTICE not in refined:
+                refined = refined.rstrip() + "\n\n" + NETWORK_SEARCH_NOTICE
+            logger.info(
+                f"[mc_log][{run_id}] 自审校完成: draft={len(draft_report)}, refined={len(refined)}"
+            )
+            return refined
+        except Exception as exc:
+            logger.warning(f"[mc_log][{run_id}] 自审校跳过，保留初稿: {exc}")
+            return draft_report

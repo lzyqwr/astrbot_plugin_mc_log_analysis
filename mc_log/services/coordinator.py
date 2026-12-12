@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 
@@ -208,12 +209,93 @@ class Coordinator:
         content, strategy = await self.extract_selected_path(
             selected, run_id=run_id, deadline=deadline
         )
+        selected_full_rel_key = selected.name
+        for rel_key, cand_path in archive_file_map.items():
+            if cand_path == selected:
+                selected_full_rel_key = rel_key
+                break
+        # Auto-augment hollow crash reports that explicitly defer root cause to earlier logs (e.g. latest.log)
+        read_archive_limit = max(0, int(self.config_manager.get().get("read_archive_file_limit", 1)))
+        if (
+            read_archive_limit > 0
+            and strategy == "A"
+            and re.search(
+                r"Failed\s+to\s+load\s+(?:registries|datapacks|data\s+packs)\s+due\s+to\s+above\s+errors|"
+                r"due\s+to\s+above\s+errors|see\s+latest\.log",
+                content,
+                re.I,
+            )
+        ):
+            selected_instance_root = self._archive_instance_root(selected_full_rel_key)
+            matching_latest = [
+                (rel_key, cand_path)
+                for rel_key, cand_path in archive_file_map.items()
+                if cand_path != selected
+                and cand_path.name.lower() == "latest.log"
+                and self._archive_instance_root(rel_key) == selected_instance_root
+            ]
+            matching_latest.sort(
+                key=lambda item: (
+                    0
+                    if (
+                        item[0].replace("\\", "/").lower() == "logs/latest.log"
+                        or item[0].replace("\\", "/").lower().endswith("/logs/latest.log")
+                    )
+                    else 1,
+                    item[0].lower(),
+                )
+            )
+            latest_candidate = matching_latest[0] if matching_latest else None
+            if latest_candidate is not None:
+                latest_rel, latest_path = latest_candidate
+                try:
+                    latest_text, _ = await self.extract_selected_path(
+                        latest_path, run_id=f"{run_id}_linked_latest", deadline=deadline
+                    )
+                    if latest_text.strip():
+                        # Prefer the Registry/Datapack loading error section near the end rather than early startup warnings
+                        reg_match = re.search(
+                            r"(?:Registry\s+loading\s+errors|Unbound\s+values\s+in\s+registry|"
+                            r"Failed\s+to\s+load\s+(?:registries|datapacks)|Failed\s+to\s+parse\s+\S+\.json)",
+                            latest_text,
+                            re.I,
+                        )
+                        if reg_match:
+                            start_pos = max(0, latest_text.rfind("\n", 0, max(0, reg_match.start() - 300)))
+                            clipped_latest = latest_text[start_pos : start_pos + 10000].strip()
+                        elif len(latest_text) > 10000:
+                            clipped_latest = latest_text[-10000:].strip()
+                        else:
+                            clipped_latest = latest_text.strip()
+                        content = (
+                            content
+                            + f"\n\n--- [归档联动补充: {latest_rel} 前置核心报错] ---\n"
+                            + clipped_latest
+                        )
+                        logger.info(
+                            f"[mc_log][{run_id}] 检测到空壳崩溃报告指向前置错误，已自动联动附加 {latest_rel} ({len(clipped_latest)} chars)"
+                        )
+                except Exception as exc:
+                    logger.warning(f"[mc_log][{run_id}] 自动联动读取 {latest_rel} 失败: {exc}")
+        same_name_count = sum(1 for p in archive_file_map.values() if p.name == selected.name)
+        selected_rel_key = selected_full_rel_key if same_name_count > 1 else selected.name
         return ExtractionResult(
             content=content,
-            source_name=selected.name,
+            source_name=selected_rel_key,
             strategy=strategy,
             archive_file_map=archive_file_map,
         )
+
+    @staticmethod
+    def _archive_instance_root(rel_key: str) -> str:
+        norm = str(rel_key or "").replace("\\", "/").strip("/")
+        parts = [p for p in norm.split("/") if p]
+        if not parts:
+            return ""
+        dir_parts = parts[:-1]
+        if dir_parts and dir_parts[-1].lower() in {"crash-reports", "logs"}:
+            dir_parts = dir_parts[:-1]
+        return "/".join(p.lower() for p in dir_parts)
 
     async def extract_selected_path(
         self, path: Path, run_id: str = "", deadline: float | None = None
@@ -498,6 +580,9 @@ class Coordinator:
                                             analysis_result.report_md,
                                             run_id=run_id,
                                             deadline=deadline,
+                                            source_name=extraction_result.source_name,
+                                            strategy=extraction_result.strategy,
+                                            elapsed=elapsed,
                                         )
                                         render_result = RenderResult(
                                             render_mode=render_mode,

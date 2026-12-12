@@ -3,15 +3,28 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width={{ image_width | default(640) }}, initial-scale=1.0">
-    <title>Minecraft Diagnostic Card</title>
-
-    <script src="https://unpkg.com/marked@4.3.0/marked.min.js"></script>
-    <link rel="stylesheet" href="https://unpkg.com/@highlightjs/cdn-assets@11.7.0/styles/github.min.css">
-    <script src="https://unpkg.com/@highlightjs/cdn-assets@11.7.0/highlight.min.js"></script>
-
+    <title>Minecraft 日志诊断报告</title>
     <style>
         :root {
             --card-width: {{ image_width | default(640) }}px;
+            --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, "Liberation Mono", "DejaVu Sans Mono", Menlo, monospace;
+
+            --canvas-bg: #eef2f6;
+            --card-border: #d5dfeb;
+            --surface: #ffffff;
+            --surface-subtle: #f8fafc;
+            --line-soft: #e2e8f0;
+            --line-faint: #f1f5f9;
+
+            --ink-primary: #0f172a;
+            --ink-body: #1e293b;
+            --ink-secondary: #475569;
+            --ink-muted: #64748b;
+        }
+
+        * {
+            box-sizing: border-box;
         }
 
         html {
@@ -30,179 +43,934 @@
             min-width: var(--card-width);
             margin: 0;
             padding: 0;
-            box-sizing: border-box;
-            background-color: transparent !important;
-            font-family: -apple-system, "Microsoft YaHei", sans-serif;
-            color: #24292e;
+            background: transparent !important;
+            font-family: var(--font-sans);
+            color: var(--ink-body);
             line-height: 1.6;
-            display: block;
+            -webkit-font-smoothing: antialiased;
+            text-rendering: optimizeLegibility;
             overflow-x: hidden;
-            border: none;
         }
 
         .card {
             width: var(--card-width);
             max-width: var(--card-width);
-            box-sizing: border-box;
-            background-color: #ffffff;
-            border: 1px solid #eaecef;
-            border-radius: 8px;
-            padding: 16px;
+            background-color: var(--canvas-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 16px;
+            overflow: hidden;
             margin: 0;
         }
 
+        /* Top Accent Bar */
+        .accent-strip {
+            height: 4px;
+            width: 100%;
+            background: linear-gradient(90deg, #10b981 0%, #34d399 48%, #38bdf8 100%);
+        }
+
+        .card.status-uncertain .accent-strip {
+            background: linear-gradient(90deg, #f59e0b 0%, #fbbf24 55%, #fb923c 100%);
+        }
+
+        .card.status-notice .accent-strip {
+            background: linear-gradient(90deg, #38bdf8 0%, #60a5fa 55%, #818cf8 100%);
+        }
+
+        /* Header Banner */
         .header {
-            border-bottom: 1px solid #eaecef;
-            padding-bottom: 15px;
-            margin-bottom: 15px;
+            position: relative;
+            background: linear-gradient(135deg, #0f172a 0%, #172338 58%, #1c2c42 100%);
+            padding: 18px 20px 16px;
+            color: #f8fafc;
+            overflow: hidden;
+        }
+
+        .header-grid-bg {
+            position: absolute;
+            right: -6px;
+            top: -10px;
+            width: 190px;
+            height: 120px;
+            opacity: 0.08;
+            pointer-events: none;
+        }
+
+        .header-top {
+            position: relative;
+            z-index: 1;
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 11px;
+            min-width: 0;
+        }
+
+        .brand-emblem {
+            flex: 0 0 38px;
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            background: rgba(16, 185, 129, 0.14);
+            border: 1px solid rgba(52, 211, 153, 0.34);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #34d399;
+        }
+
+        .card.status-uncertain .brand-emblem {
+            background: rgba(245, 158, 11, 0.14);
+            border-color: rgba(251, 191, 36, 0.36);
+            color: #fbbf24;
+        }
+
+        .card.status-notice .brand-emblem {
+            background: rgba(56, 189, 248, 0.14);
+            border-color: rgba(125, 211, 252, 0.34);
+            color: #7dd3fc;
+        }
+
+        .brand-emblem svg {
+            width: 21px;
+            height: 21px;
+        }
+
+        .brand-text {
+            min-width: 0;
+        }
+
+        .brand-title {
+            margin: 0;
+            font-size: 18px;
+            font-weight: 700;
+            line-height: 1.25;
+            letter-spacing: 0.01em;
+            color: #f8fafc;
+        }
+
+        .brand-sub {
+            margin-top: 3px;
+            font-size: 11.5px;
+            color: #94a3b8;
+            letter-spacing: 0.03em;
+            font-family: var(--font-mono);
+        }
+
+        /* Status Pill */
+        .status-badge {
+            flex: 0 0 auto;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            font-weight: 600;
+            line-height: 1.2;
+            letter-spacing: 0.02em;
+            background: rgba(16, 185, 129, 0.16);
+            color: #6ee7b7;
+            border: 1px solid rgba(52, 211, 153, 0.34);
+            margin-top: 2px;
+        }
+
+        .status-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: #34d399;
+        }
+
+        .card.status-uncertain .status-badge {
+            background: rgba(245, 158, 11, 0.16);
+            color: #fde68a;
+            border-color: rgba(251, 191, 36, 0.36);
+        }
+
+        .card.status-uncertain .status-dot {
+            background: #fbbf24;
+        }
+
+        .card.status-notice .status-badge {
+            background: rgba(56, 189, 248, 0.16);
+            color: #bae6fd;
+            border-color: rgba(125, 211, 252, 0.34);
+        }
+
+        .card.status-notice .status-dot {
+            background: #38bdf8;
+        }
+
+        /* Header Meta Chips */
+        .meta-strip {
+            position: relative;
+            z-index: 1;
+            margin-top: 13px;
+            padding-top: 11px;
+            border-top: 1px solid rgba(148, 163, 184, 0.16);
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 7px;
+        }
+
+        .meta-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 8px;
+            border-radius: 6px;
+            background: rgba(15, 23, 42, 0.42);
+            border: 1px solid rgba(148, 163, 184, 0.2);
+            font-size: 11px;
+            line-height: 1.3;
+            color: #cbd5e1;
+            font-family: var(--font-mono);
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .meta-chip svg {
+            width: 12px;
+            height: 12px;
+            color: #94a3b8;
+            flex: 0 0 auto;
+        }
+
+        /* Body Container */
+        .body {
+            padding: 15px 16px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        /* Shared Section Head */
+        .section-head {
             display: flex;
             align-items: center;
             justify-content: space-between;
-        }
-
-        .header h1 {
-            font-size: 18px;
-            font-weight: 700;
-            color: #1f2328;
-            display: flex;
-            align-items: center;
             gap: 8px;
-            margin: 0;
+            padding-bottom: 9px;
+            margin-bottom: 10px;
+            border-bottom: 1px solid var(--line-faint);
         }
 
-        .icon-box {
-            width: 6px;
-            height: 20px;
-            background-color: #d73a49;
-            border-radius: 3px;
-            display: inline-block;
+        .sec-title {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13.5px;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            color: var(--ink-primary);
         }
 
-        .timestamp {
+        .sec-ico {
+            width: 15px;
+            height: 15px;
+            flex: 0 0 auto;
+        }
+
+        .sec-title-indigo { color: #3730a3; }
+        .sec-title-emerald { color: #065f46; }
+        .sec-title-sky { color: #0369a1; }
+        .sec-title-slate { color: #334155; }
+
+        .sec-count,
+        .sec-hint {
             font-size: 11px;
-            color: #6e7781;
-            font-family: Consolas, monospace;
+            font-weight: 500;
+            color: var(--ink-muted);
+            background: var(--surface-subtle);
+            border: 1px solid var(--line-soft);
+            border-radius: 999px;
+            padding: 2px 8px;
+            line-height: 1.35;
         }
 
-        #content {
-            font-size: 14px;
+        /* Hero Card (核心问题) */
+        .hero-card {
+            border-radius: 12px;
+            padding: 13px 16px 14px;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+
+        .hero-card .section-head {
+            padding-bottom: 8px;
+            margin-bottom: 8px;
+        }
+
+        .hero-crash {
+            background: linear-gradient(180deg, #fff5f6 0%, #ffffff 42%);
+            border: 1px solid #fecdd3;
+            border-left: 4px solid #e11d48;
+        }
+
+        .hero-crash .sec-title {
+            color: #be123c;
+        }
+
+        .hero-crash .hero-head {
+            border-bottom-color: #ffe4e6;
+        }
+
+        .hero-uncertain {
+            background: linear-gradient(180deg, #fffbeb 0%, #ffffff 42%);
+            border: 1px solid #fde68a;
+            border-left: 4px solid #d97706;
+        }
+
+        .hero-uncertain .sec-title {
+            color: #b45309;
+        }
+
+        .hero-uncertain .hero-head {
+            border-bottom-color: #fef3c7;
+        }
+
+        .pill-uncertain {
+            font-family: var(--font-mono);
+            font-size: 10.5px;
+            font-weight: 700;
+            color: #92400e;
+            background: #fef3c7;
+            border: 1px solid #fcd34d;
+            border-radius: 999px;
+            padding: 2px 8px;
+        }
+
+        .hero-text {
+            margin: 0;
+            font-size: 14.5px;
+            line-height: 1.72;
+            font-weight: 500;
+            color: var(--ink-primary);
             overflow-wrap: anywhere;
             word-break: break-word;
         }
 
-        #content h1, #content h2 {
-            border-bottom: 1px solid #eaecef;
-            padding-bottom: 0.3em;
-            margin-top: 20px;
-            margin-bottom: 10px;
+        .hero-text + .hero-text {
+            margin-top: 8px;
+        }
+
+        /* Standard White Cards */
+        .section-card {
+            background: var(--surface);
+            border: 1px solid var(--line-soft);
+            border-radius: 12px;
+            padding: 14px 16px;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+
+        /* Evidence List */
+        .ev-list {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .ev-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            padding: 8px 0;
+            border-bottom: 1px solid var(--line-faint);
+        }
+
+        .ev-item:first-child {
+            padding-top: 1px;
+        }
+
+        .ev-item:last-child {
+            padding-bottom: 1px;
+            border-bottom: none;
+        }
+
+        .ev-badge {
+            flex: 0 0 auto;
+            min-width: 32px;
+            height: 22px;
+            padding: 0 6px;
+            border-radius: 6px;
+            background: #eef2ff;
+            color: #3730a3;
+            border: 1px solid #c7d2fe;
+            font-family: var(--font-mono);
+            font-size: 11px;
+            font-weight: 700;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            margin-top: 2px;
+        }
+
+        .ev-dot {
+            flex: 0 0 7px;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #6366f1;
+            margin: 9px 4px 0 4px;
+        }
+
+        .ev-text {
+            flex: 1;
+            min-width: 0;
+            font-size: 13.5px;
+            line-height: 1.66;
+            color: var(--ink-body);
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        /* Resolution Steps */
+        .step-list {
+            display: flex;
+            flex-direction: column;
+            gap: 9px;
+        }
+
+        .step-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 11px;
+            padding: 11px 12px;
+            border-radius: 10px;
+            background: #f8fafc;
+            border: 1px solid #e6edf5;
+        }
+
+        .step-num {
+            flex: 0 0 24px;
+            width: 24px;
+            height: 24px;
+            border-radius: 7px;
+            background: #1e293b;
+            color: #f8fafc;
+            font-family: var(--font-mono);
+            font-size: 12px;
+            font-weight: 700;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            margin-top: 1px;
+        }
+
+        .step-main {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .step-action {
+            font-size: 13.6px;
+            line-height: 1.68;
+            color: var(--ink-primary);
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .step-meta {
+            margin-top: 8px;
+            padding-top: 8px;
+            border-top: 1px dashed #dce5f0;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .step-pills {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .meta-pill {
+            display: inline-flex;
+            align-items: center;
+            font-size: 11px;
+            font-weight: 600;
+            line-height: 1.25;
+            padding: 2px 8px;
+            border-radius: 999px;
+            border: 1px solid transparent;
+        }
+
+        .risk-low {
+            background: #ecfdf5;
+            color: #047857;
+            border-color: #a7f3d0;
+        }
+
+        .risk-mid {
+            background: #fffbeb;
+            color: #b45309;
+            border-color: #fde68a;
+        }
+
+        .risk-high {
+            background: #fef2f2;
+            color: #be123c;
+            border-color: #fecdd3;
+        }
+
+        .risk-neutral {
+            background: #f1f5f9;
+            color: #334155;
+            border-color: #cbd5e1;
+        }
+
+        .side-client {
+            background: #eff6ff;
+            color: #1d4ed8;
+            border-color: #bfdbfe;
+        }
+
+        .side-server {
+            background: #f5f3ff;
+            color: #6d28d9;
+            border-color: #ddd6fe;
+        }
+
+        .side-both {
+            background: #f1f5f9;
+            color: #334155;
+            border-color: #cbd5e1;
+        }
+
+        .pill-ev-ref {
+            background: #eef2ff;
+            color: #4338ca;
+            border-color: #c7d2fe;
+            font-family: var(--font-mono);
+        }
+
+        .step-revert {
+            display: flex;
+            align-items: flex-start;
+            gap: 5px;
+            font-size: 12px;
+            line-height: 1.52;
+            color: var(--ink-secondary);
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .mini-ico {
+            width: 13px;
+            height: 13px;
+            flex: 0 0 auto;
+            margin-top: 2px;
+            color: #0d9488;
+        }
+
+        /* Confirmation Card & Compact OK Bar */
+        .confirm-list {
+            margin: 0;
+            padding: 0;
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+
+        .confirm-item {
+            position: relative;
+            padding-left: 16px;
+            font-size: 13.4px;
+            line-height: 1.64;
+            color: var(--ink-body);
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .confirm-item::before {
+            content: "";
+            position: absolute;
+            left: 2px;
+            top: 9px;
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: #0284c7;
+        }
+
+        .confirm-ok-bar {
+            background: #f0fdf4;
+            border: 1px solid #bbf7d0;
+            border-radius: 10px;
+            padding: 10px 14px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .confirm-ok-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 12px;
+            font-weight: 700;
+            color: #15803d;
+            background: #dcfce7;
+            border: 1px solid #86efac;
+            border-radius: 999px;
+            padding: 2px 9px;
+        }
+
+        .confirm-ok-badge .mini-ico {
+            margin-top: 0;
+            color: #16a34a;
+        }
+
+        .confirm-ok-text {
+            font-size: 12.5px;
+            color: #166534;
+        }
+
+        /* Network Notice */
+        .notice-bar {
+            background: #f0f9ff;
+            border: 1px solid #bae6fd;
+            border-radius: 10px;
+            padding: 9px 13px;
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            font-size: 12px;
+            line-height: 1.55;
+            color: #0369a1;
+        }
+
+        .notice-ico {
+            width: 14px;
+            height: 14px;
+            flex: 0 0 auto;
+            margin-top: 2px;
+            color: #0284c7;
+        }
+
+        /* Technical Inline Tokens */
+        .tok {
+            font-family: var(--font-mono);
+            font-size: 0.87em;
+            padding: 1px 5px;
+            margin: 0 1.5px;
+            border-radius: 4px;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            white-space: normal;
+            box-decoration-break: clone;
+            -webkit-box-decoration-break: clone;
+        }
+
+        .tok-nowrap {
+            white-space: nowrap;
+        }
+
+        .tok-code,
+        .tok-file {
+            background: #f1f5f9;
+            color: #1e293b;
+            border: 1px solid #e2e8f0;
+        }
+
+        .tok-exc {
+            background: #fff1f2;
+            color: #be123c;
+            border: 1px solid #fecdd3;
             font-weight: 600;
         }
 
-        #content h3 { margin-top: 15px; font-size: 1.1em; }
+        .tok-res {
+            background: #ecfdf5;
+            color: #065f46;
+            border: 1px solid #a7f3d0;
+        }
 
-        #content p { margin-bottom: 12px; }
+        .tok-privacy {
+            background: #f8fafc;
+            color: #64748b;
+            border: 1px dashed #cbd5e1;
+            font-size: 0.84em;
+        }
 
-        #content pre {
-            padding: 12px;
-            overflow-x: hidden;
+        .tok-arrow {
+            color: #94a3b8;
+            font-weight: 700;
+            padding: 0 3px;
+        }
+
+        .tok-url {
+            font-family: var(--font-mono);
+            font-size: 0.88em;
+            color: #0369a1;
+            word-break: break-all;
+        }
+
+        /* Fallback Markdown Styles */
+        .md-body {
+            font-size: 13.8px;
+            line-height: 1.7;
+            color: var(--ink-body);
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .md-h {
+            margin: 14px 0 8px;
+            color: var(--ink-primary);
+            font-weight: 700;
+            line-height: 1.4;
+        }
+
+        .md-h:first-child {
+            margin-top: 0;
+        }
+
+        .md-h1 { font-size: 16px; border-bottom: 1px solid var(--line-soft); padding-bottom: 5px; }
+        .md-h2 { font-size: 15px; }
+        .md-h3, .md-h4 { font-size: 14px; color: #334155; }
+
+        .md-p {
+            margin: 0 0 10px;
+        }
+
+        .md-p:last-child {
+            margin-bottom: 0;
+        }
+
+        .md-list,
+        .md-olist {
+            margin: 0 0 10px;
+            padding-left: 20px;
+        }
+
+        .md-list li,
+        .md-olist li {
+            margin-bottom: 5px;
+        }
+
+        .md-quote {
+            margin: 0 0 10px;
+            padding: 8px 12px;
+            background: #f8fafc;
+            border-left: 3px solid #94a3b8;
+            border-radius: 0 6px 6px 0;
+            color: var(--ink-secondary);
+        }
+
+        .md-hr {
+            border: none;
+            border-top: 1px solid var(--line-soft);
+            margin: 12px 0;
+        }
+
+        .code-block {
+            margin: 0 0 10px;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid #334155;
+            background: #0f172a;
+        }
+
+        .code-lang {
+            padding: 4px 10px;
+            font-family: var(--font-mono);
+            font-size: 10.5px;
+            color: #94a3b8;
+            background: #1e293b;
+            border-bottom: 1px solid #334155;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .code-block pre {
+            margin: 0;
+            padding: 10px 12px;
+            font-family: var(--font-mono);
             font-size: 12px;
-            line-height: 1.45;
-            background-color: #f6f8fa;
-            border-radius: 6px;
-            margin-bottom: 12px;
+            line-height: 1.5;
+            color: #e2e8f0;
             white-space: pre-wrap;
-            word-wrap: break-word;
-            border: 1px solid #d0d7de;
+            word-break: break-word;
+            overflow-x: hidden;
         }
 
-        #content code {
-            padding: 0.2em 0.4em;
-            font-size: 85%;
-            background-color: rgba(175, 184, 193, 0.2);
-            border-radius: 4px;
-            font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+        .empty-msg {
+            margin: 0;
+            color: var(--ink-muted);
         }
 
-        #content pre code {
-            padding: 0;
-            background-color: transparent;
-        }
-
-        #content blockquote {
-            padding: 0 1em;
-            color: #57606a;
-            border-left: 0.25em solid #d0d7de;
-            margin: 0 0 16px 0;
-        }
-
+        /* Footer */
         .footer {
-            margin-top: 25px;
-            padding-top: 15px;
-            border-top: 1px solid #eaecef;
-            text-align: right;
-            font-size: 10px;
-            color: #8c959f;
+            padding: 10px 18px 12px;
+            background: #f8fafc;
+            border-top: 1px solid var(--line-soft);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            font-size: 11px;
+            color: var(--ink-muted);
         }
 
-        #raw-markdown { display: none; }
+        .footer-left {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-family: var(--font-mono);
+            font-weight: 500;
+            color: #64748b;
+        }
+
+        .footer-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 2px;
+            background: #10b981;
+            display: inline-block;
+        }
+
+        .card.status-uncertain .footer-dot {
+            background: #f59e0b;
+        }
+
+        .card.status-notice .footer-dot {
+            background: #38bdf8;
+        }
+
+        .footer-right {
+            color: #94a3b8;
+        }
+
+        #raw-fallback {
+            display: none;
+        }
     </style>
 </head>
 <body>
+    <div class="card status-{{ status_kind | default('diagnosed') | e }}">
+        <div class="accent-strip"></div>
 
-    <div class="card">
-        <div class="header">
-            <h1><span class="icon-box"></span>分析结果</h1>
-            <span class="timestamp" id="current-time">{{ time | default('Generating...') }}</span>
-        </div>
+        <header class="header">
+            <svg class="header-grid-bg" viewBox="0 0 200 120" fill="none" aria-hidden="true">
+                <path d="M120 8L150 25V59L120 76L90 59V25L120 8Z" stroke="#94a3b8" stroke-width="1.4"/>
+                <path d="M120 8V42M120 42L150 25M120 42L90 25" stroke="#94a3b8" stroke-width="1.1"/>
+                <path d="M170 36L200 53V87L170 104L140 87V53L170 36Z" stroke="#94a3b8" stroke-width="1.4"/>
+                <path d="M170 36V70M170 70L200 53M170 70L140 53" stroke="#94a3b8" stroke-width="1.1"/>
+                <path d="M70 48L100 65V99L70 116L40 99V65L70 48Z" stroke="#94a3b8" stroke-width="1.2"/>
+            </svg>
 
-        <textarea id="raw-markdown">
-{{ message or content or "Error: No data received." }}
-        </textarea>
+            <div class="header-top">
+                <div class="brand">
+                    <div class="brand-emblem" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                            <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+                            <line x1="12" y1="22.08" x2="12" y2="12"/>
+                        </svg>
+                    </div>
+                    <div class="brand-text">
+                        <h1 class="brand-title">Minecraft 日志诊断</h1>
+                        <div class="brand-sub">CRASH &amp; LOG DIAGNOSTIC REPORT</div>
+                    </div>
+                </div>
+                <span class="status-badge">
+                    <span class="status-dot"></span>
+                    <span>{{ status_label | default('已完成诊断') | e }}</span>
+                </span>
+            </div>
 
-        <div id="content"></div>
+            <div class="meta-strip">
+                {% if source_name %}
+                <span class="meta-chip">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                        <polyline points="14 2 14 8 20 8"/>
+                    </svg>
+                    <span>{{ source_name | e }}</span>
+                </span>
+                {% endif %}
+                <span class="meta-chip" id="current-time">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10"/>
+                        <polyline points="12 6 12 12 16 14"/>
+                    </svg>
+                    <span id="time-text">{{ time | default('') | e }}</span>
+                </span>
+                {% if elapsed_text %}
+                <span class="meta-chip">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                    </svg>
+                    <span>{{ elapsed_text | e }}</span>
+                </span>
+                {% endif %}
+                {% if strategy_label %}
+                <span class="meta-chip">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+                        <polyline points="2 17 12 22 22 17"/>
+                        <polyline points="2 12 12 17 22 12"/>
+                    </svg>
+                    <span>{{ strategy_label | e }}</span>
+                </span>
+                {% endif %}
+            </div>
+        </header>
 
-        <div class="footer">
-            内容由AI生成
-        </div>
+        <main class="body" id="report-body">
+            {% if report_html %}
+            {{ report_html | safe }}
+            {% else %}
+            <textarea id="raw-fallback">{{ (message or text or content or '未接收到分析内容。') | e }}</textarea>
+            <section class="section-card fallback-card">
+                <div class="md-body" id="fallback-content"></div>
+            </section>
+            {% endif %}
+        </main>
+
+        <footer class="footer">
+            <span class="footer-left">
+                <span class="footer-dot"></span>
+                <span>MC Log Analysis</span>
+            </span>
+            <span class="footer-right">内容由 AI 生成 · 请结合实际环境验证</span>
+        </footer>
     </div>
 
+    {% if not report_html %}
     <script>
-        window.onload = function() {
-            try {
-                const rawEl = document.getElementById('raw-markdown');
-                let rawText = rawEl.value || "";
-
-                if (rawText.includes('\\n')) {
-                    rawText = rawText.replace(/\\n/g, '\n');
-                }
-
-                if (typeof marked !== 'undefined') {
-                    const contentDiv = document.getElementById('content');
-                    contentDiv.innerHTML = marked.parse(rawText);
-                } else {
-                    document.getElementById('content').innerText = "Error: marked.js failed to load.";
-                }
-
-                if (typeof hljs !== 'undefined') {
-                    document.querySelectorAll('pre code').forEach((block) => {
-                        hljs.highlightElement(block);
-                    });
-                }
-
-                const timeEl = document.getElementById('current-time');
-                if (timeEl.innerText === 'Generating...') {
-                    const now = new Date();
-                    timeEl.innerText = now.getFullYear() + '/' + 
-                                       (now.getMonth()+1).toString().padStart(2,'0') + '/' + 
-                                       now.getDate().toString().padStart(2,'0') + ' ' + 
-                                       now.getHours().toString().padStart(2,'0') + ':' + 
-                                       now.getMinutes().toString().padStart(2,'0');
-                }
-            } catch (e) {
-                console.error(e);
-                document.getElementById('content').innerHTML = "<p style='color:red'>Render Error: " + e.message + "</p>";
+        (function() {
+            var rawEl = document.getElementById('raw-fallback');
+            var outEl = document.getElementById('fallback-content');
+            if (rawEl && outEl) {
+                var txt = (rawEl.value || '').replace(/\\n/g, '\n');
+                outEl.textContent = txt;
+                outEl.style.whiteSpace = 'pre-wrap';
             }
-        };
+            var timeEl = document.getElementById('time-text');
+            if (timeEl && !timeEl.textContent.trim()) {
+                var now = new Date();
+                timeEl.textContent = now.getFullYear() + '/' +
+                    String(now.getMonth() + 1).padStart(2, '0') + '/' +
+                    String(now.getDate()).padStart(2, '0') + ' ' +
+                    String(now.getHours()).padStart(2, '0') + ':' +
+                    String(now.getMinutes()).padStart(2, '0');
+            }
+        })();
     </script>
+    {% endif %}
 </body>
 </html>

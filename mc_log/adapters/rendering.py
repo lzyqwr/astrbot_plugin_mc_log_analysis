@@ -15,6 +15,7 @@ import astrbot.api.message_components as Comp
 from astrbot.api import logger
 
 from ..config import MAX_CODE_BLOCK_MESSAGE_CHARS
+from .report_html import build_report_render_context
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -47,15 +48,24 @@ class RenderingAdapter:
             return sample
         return sample[:limit] + "...[truncated]"
 
-    def _html_render_payload(self, markdown_text: str) -> tuple[dict, dict]:
+    def _html_render_payload(
+        self,
+        markdown_text: str,
+        *,
+        source_name: str = "",
+        strategy: str = "",
+        elapsed: float | None = None,
+    ) -> tuple[dict, dict]:
         time_str = time.strftime("%Y/%m/%d %H:%M", time.localtime())
         image_width = int(self._cfg().get("image_width", 640))
-        data = {
-            "message": markdown_text,
-            "text": markdown_text,
-            "time": time_str,
-            "image_width": image_width,
-        }
+        data = build_report_render_context(
+            markdown_text,
+            time_str=time_str,
+            image_width=image_width,
+            source_name=source_name,
+            strategy=strategy,
+            elapsed=elapsed,
+        )
         options = {
             "type": "png",
             "quality": None,
@@ -75,7 +85,16 @@ class RenderingAdapter:
         (render_dir / ".mc_log_analysis").write_text("1", encoding="utf-8")
         return render_dir
 
-    async def render_report(self, markdown_text: str, run_id: str = "", deadline: float | None = None) -> tuple[str, str]:
+    async def render_report(
+        self,
+        markdown_text: str,
+        run_id: str = "",
+        deadline: float | None = None,
+        *,
+        source_name: str = "",
+        strategy: str = "",
+        elapsed: float | None = None,
+    ) -> tuple[str, str]:
         mode = self._cfg()["render_mode"]
         if mode == "plain_text":
             logger.info(f"[mc_log][{run_id}] 使用纯文本输出模式")
@@ -84,7 +103,15 @@ class RenderingAdapter:
         if mode == "html_to_image":
             try:
                 timeout_sec = min(float(self._cfg()["html_render_timeout_sec"]), max(0.1, self.runtime.time_left(deadline)))
-                image_path = await asyncio.wait_for(self.render_markdown_html_file(markdown_text), timeout=timeout_sec)
+                image_path = await asyncio.wait_for(
+                    self.render_markdown_html_file(
+                        markdown_text,
+                        source_name=source_name,
+                        strategy=strategy,
+                        elapsed=elapsed,
+                    ),
+                    timeout=timeout_sec,
+                )
                 if image_path:
                     logger.info(f"[mc_log][{run_id}] HTML本地图片渲染成功: path={self._preview_text(image_path, 200)}")
                     return "image_file", image_path
@@ -109,7 +136,15 @@ class RenderingAdapter:
 
         logger.warning(f"[mc_log][{run_id}] 未知渲染模式: {mode}，回退到HTML渲染")
         try:
-            image_path = await asyncio.wait_for(self.render_markdown_html_file(markdown_text), timeout=self._cfg()["html_render_timeout_sec"])
+            image_path = await asyncio.wait_for(
+                self.render_markdown_html_file(
+                    markdown_text,
+                    source_name=source_name,
+                    strategy=strategy,
+                    elapsed=elapsed,
+                ),
+                timeout=self._cfg()["html_render_timeout_sec"],
+            )
             if image_path:
                 return "image_file", image_path
         except Exception as exc:
@@ -117,11 +152,23 @@ class RenderingAdapter:
         fallback = markdown_text + "\n\n" + self._msg("html_render_fallback_notice")
         return "text", fallback
 
-    async def render_markdown_html(self, markdown_text: str) -> str:
+    async def render_markdown_html(
+        self,
+        markdown_text: str,
+        *,
+        source_name: str = "",
+        strategy: str = "",
+        elapsed: float | None = None,
+    ) -> str:
         if not self.html_template_path.exists():
             raise FileNotFoundError(f"html template not found: {self.html_template_path}")
         template = self.html_template_path.read_text(encoding="utf-8")
-        data, options = self._html_render_payload(markdown_text)
+        data, options = self._html_render_payload(
+            markdown_text,
+            source_name=source_name,
+            strategy=strategy,
+            elapsed=elapsed,
+        )
         url = await self.html_render_func(
             template,
             data,
@@ -129,8 +176,20 @@ class RenderingAdapter:
         )
         return str(url)
 
-    async def render_markdown_html_file(self, markdown_text: str) -> str:
-        rendered = await self.render_markdown_html(markdown_text)
+    async def render_markdown_html_file(
+        self,
+        markdown_text: str,
+        *,
+        source_name: str = "",
+        strategy: str = "",
+        elapsed: float | None = None,
+    ) -> str:
+        rendered = await self.render_markdown_html(
+            markdown_text,
+            source_name=source_name,
+            strategy=strategy,
+            elapsed=elapsed,
+        )
         if rendered.startswith(("http://", "https://")):
             return await self.download_rendered_image(rendered)
         if rendered.startswith("file:///"):

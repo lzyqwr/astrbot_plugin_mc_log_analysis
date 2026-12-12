@@ -456,26 +456,131 @@ class ToolRegistry:
             return f"`{resolved_key}` 看起来是二进制文件，无法直接作为文本分析。"
 
         limit = max(1000, min(int(max_chars or MAX_ARCHIVE_TOOL_CHARS), 80000))
+        is_modlist_file = bool(
+            re.search(r"(?:模组列表|mod[_ -]?list|mods\.txt)", resolved_key, re.I)
+        )
         try:
-            text, strategy = await self.extraction_domain.extract_path_by_strategy(
-                resolved_path,
-                self.file_adapter.read_text_with_fallback,
-                run_id="read_archive_file",
-            )
+            if is_modlist_file:
+                text = await self.file_adapter.read_text_with_fallback(resolved_path)
+                strategy = "RAW_MODLIST"
+            else:
+                text, strategy = await self.extraction_domain.extract_path_by_strategy(
+                    resolved_path,
+                    self.file_adapter.read_text_with_fallback,
+                    run_id="read_archive_file",
+                )
         except Exception as exc:
             logger.warning(f"[mc_log][tool] 提取归档文件失败: path={resolved_path}, err={exc}")
             return f"读取 `{resolved_key}` 失败：{exc}"
+        # For secondary logs (e.g. latest.log / pre-crash output), also rescue mod-version lines matching primary crash tokens
+        if not is_modlist_file and hasattr(self.runtime, "get_active_primary_content"):
+            primary_txt = self.runtime.get_active_primary_content(event)
+            if primary_txt:
+                try:
+                    raw_secondary = await self.file_adapter.read_text_with_fallback(resolved_path)
+                    mod_clues = self._extract_related_mod_versions(primary_txt, raw_secondary, existing_text=text)
+                    if mod_clues:
+                        text = text.rstrip() + "\n\n--- [与主日志关联的模组版本线索] ---\n" + "\n".join(mod_clues)
+                except Exception:
+                    pass
         text = self.privacy_service.guard_for_llm(text)
         if len(text) > limit:
-            text = text[:limit] + "\n...[内容已截断]..."
+            is_launcher_log = bool(
+                re.search(r"(?:pcl|hmcl|fcl|launcher|启动器)", resolved_key, re.I)
+            )
+            if is_launcher_log:
+                # Multi-session launcher logs append chronologically; keep env header + most recent tail session
+                head_len = min(1500, limit // 4)
+                tail_len = max(500, limit - head_len - 60)
+                text = (
+                    text[:head_len].rstrip()
+                    + "\n...[已省略更早的历史启动会话，保留最近一次启动会话尾部]...\n"
+                    + text[-tail_len:].lstrip()
+                )
+            else:
+                text = text[:limit] + "\n...[内容已截断]..."
         logger.info(
             f"[mc_log][tool] read_archive_file 命中: file={resolved_key}, strategy={strategy}, raw_bytes={len(raw)}, returned_chars={len(text)}"
         )
+        if hasattr(self.runtime, "record_archive_tool_excerpt"):
+            self.runtime.record_archive_tool_excerpt(event, resolved_key, text)
         return self.http_adapter.tool_response_sanitize(
             f"归档文件 `{resolved_key}` 内容（提取策略：{strategy}）:\n{text}",
             "read_archive_file",
             reference_only=False,
+            max_chars=limit + 400,
+            strip_html_tags=False,
         )
+
+    def _extract_related_mod_versions(
+        self,
+        primary_text: str,
+        raw_secondary: str,
+        existing_text: str = "",
+        max_items: int = 12,
+    ) -> list[str]:
+        """Rescue mod-version lines from a secondary archive log for mod IDs referenced in the primary crash."""
+        stop = {
+            "java", "lang", "util", "net", "com", "org", "minecraft", "client", "server", "mods",
+            "forge", "neoforge", "fabric", "mixin", "mixins", "error", "exception", "thread",
+            "render", "main", "init", "core", "api", "impl", "common", "world", "level", "entity",
+            "block", "item", "system", "details", "stacktrace", "caused", "transformer", "bootstrap",
+            "crash", "report", "version", "file", "line", "method", "class", "object", "string",
+            "void", "null", "true", "false", "info", "warn", "debug", "fatal", "loading", "loader",
+        }
+        # Collect candidate mod tokens from the crash head / stacktrace (top 4000 chars of primary extracted text)
+        head = primary_text[:4000].lower()
+        tokens: set[str] = set()
+        for tok in re.findall(r"[a-z][a-z0-9_-]{3,32}", head):
+            if tok not in stop:
+                tokens.add(tok)
+                nodash = tok.replace("-", "").replace("_", "")
+                if len(nodash) >= 4:
+                    tokens.add(nodash)
+        if not tokens:
+            return []
+        existing_low = existing_text.lower()
+        clues: list[str] = []
+        seen: set[str] = set()
+        neo_mod_re = re.compile(r"^\s+(.+?)\s+([0-9][^\s()]*)\s+\(([a-z0-9_-]{2,40})\)\s*$", re.I)
+        fab_mod_re = re.compile(r"^\s*-\s+([a-z0-9_-]{2,36})\s+([0-9][^\s]*)", re.I)
+        found_jar_re = re.compile(r'Found\s+mod\s+file\s+"([^"]+\.jar)"|Found\s+mod\s+file\s+([^\s\]]+\.jar)', re.I)
+        for line in raw_secondary.replace("\r\r\n", "\n").replace("\r\n", "\n").splitlines():
+            if len(clues) >= max_items:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
+            matched_line = None
+            m_neo = neo_mod_re.match(line)
+            if m_neo:
+                mid = m_neo.group(3).lower()
+                if mid in tokens or mid.replace("-", "").replace("_", "") in tokens:
+                    matched_line = stripped
+            if matched_line is None:
+                m_fab = fab_mod_re.match(line)
+                if m_fab:
+                    mid = m_fab.group(1).lower()
+                    if mid in tokens or mid.replace("-", "").replace("_", "") in tokens:
+                        matched_line = stripped
+            if matched_line is None and "|" in stripped and ".jar" in stripped.lower():
+                cols = [c.strip().lower() for c in stripped.split("|") if c.strip()]
+                if len(cols) >= 4 and cols[2] in tokens:
+                    matched_line = stripped
+            if matched_line is None:
+                m_jar = found_jar_re.search(stripped)
+                if m_jar:
+                    jar_raw = m_jar.group(1) or m_jar.group(2) or ""
+                    jar_name = jar_raw.lower()
+                    jar_tokens = re.findall(r"[a-z][a-z0-9_]{3,32}", jar_name)
+                    if any(jt in tokens for jt in jar_tokens):
+                        matched_line = f"Found mod file: {jar_raw}"
+            if matched_line:
+                key = matched_line.lower()
+                if key not in seen and key not in existing_low:
+                    seen.add(key)
+                    clues.append(matched_line)
+        return clues
 
     def build_available_files_prompt_block(self, files: list[str]) -> str:
         limit = max(0, int(self._cfg().get("read_archive_file_limit", 1)))

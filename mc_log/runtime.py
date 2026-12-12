@@ -294,6 +294,7 @@ class PluginRuntime:
         session = self._archive_sessions.get(key, ArchiveSessionState())
         session.file_map = dict(archive_file_map or {})
         session.tool_calls = 0
+        session.tool_excerpts = []
         self._archive_sessions[key] = session
 
     def set_active_primary_source_name(self, event, source_name: str):
@@ -318,8 +319,53 @@ class PluginRuntime:
         session = self._archive_sessions.get(key)
         if not session or not session.primary_source_name:
             return False
-        requested_name = Path(str(archive_key or "")).name.lower().strip()
-        return bool(requested_name and requested_name == session.primary_source_name.lower().strip())
+        primary = session.primary_source_name.replace("\\", "/").lower().strip()
+        req_norm = str(archive_key or "").replace("\\", "/").lower().strip()
+        if "/" in primary:
+            return bool(req_norm and req_norm == primary)
+        requested_name = Path(req_norm).name.lower().strip()
+        return bool(requested_name and requested_name == primary)
+
+    def set_active_primary_content(self, event, content: str):
+        key = self.event_context_key(event)
+        if not key:
+            return
+        session = self._archive_sessions.get(key, ArchiveSessionState())
+        session.primary_content = str(content or "")[:64000]
+        self._archive_sessions[key] = session
+
+    def get_active_primary_content(self, event) -> str:
+        key = self.event_context_key(event)
+        if not key:
+            return ""
+        session = self._archive_sessions.get(key)
+        return session.primary_content if session else ""
+
+    def record_archive_tool_excerpt(self, event, file_key: str, text: str, max_chars: int = 36000):
+        key = self.event_context_key(event)
+        if not key or not text:
+            return
+        session = self._archive_sessions.get(key, ArchiveSessionState())
+        raw_text = str(text)
+        if len(raw_text) > max_chars:
+            head_len = max_chars // 2
+            tail_len = max(1000, max_chars - head_len)
+            clipped = (
+                raw_text[:head_len].rstrip()
+                + "\n\n...[中间内容已省略，以下保留尾部片段]...\n\n"
+                + raw_text[-tail_len:].lstrip()
+            )
+        else:
+            clipped = raw_text
+        session.tool_excerpts.append((str(file_key), clipped))
+        self._archive_sessions[key] = session
+
+    def get_archive_tool_excerpts(self, event) -> list[tuple[str, str]]:
+        key = self.event_context_key(event)
+        if not key:
+            return []
+        session = self._archive_sessions.get(key)
+        return list(session.tool_excerpts) if session else []
 
     def consume_archive_tool_call(self, event, cfg) -> tuple[bool, str]:
         key = self.event_context_key(event)

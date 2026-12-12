@@ -154,6 +154,8 @@ class ArchiveSessionState:
     file_map: dict[str, Path] = field(default_factory=dict)
     tool_calls: int = 0
     primary_source_name: str = ""
+    primary_content: str = ""
+    tool_excerpts: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass

@@ -655,6 +655,282 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["results"][0]["fix_status"], "fixed_possible")
         self.assertEqual(payload["results"][0]["evidence"][0]["source"], "github_releases")
 
+    async def test_read_archive_file_full_limit_raw_modlist_and_related_mod_versions(self):
+        # Even with default small tool_snippet_chars, read_archive_file must honor max_chars and preserve <init>
+        tight_cfg = ConfigManager({"read_archive_file_limit": 3, "tool_snippet_chars": 600})
+        runtime = PluginRuntime()
+        privacy = PrivacyService()
+        extraction_domain = ExtractionDomain(tight_cfg.get)
+        file_adapter = FileAdapter(tight_cfg, runtime)
+        http_adapter = HttpToolAdapter(tight_cfg, privacy)
+        registry = ToolRegistry(
+            self.context,
+            tight_cfg,
+            runtime,
+            file_adapter,
+            http_adapter,
+            privacy,
+            extraction_domain,
+        )
+
+        modlist_path = self.case_root / "模组列表.txt"
+        modlist_lines = ["|-> Travel Anchors: 缺少前置 ['libx']"] + [
+            f"|  |-> FillerMod{i} (1.0.{i}) [filler-{i}.jar]" for i in range(40)
+        ] + ["|  |-> LibX (1.21.1-6.0.6) [LibX-1.21.1-6.0.6.jar]"]
+        modlist_path.write_text("\n".join(modlist_lines), encoding="utf-8")
+
+        latest_path = self.case_root / "latest.log"
+        latest_path.write_text(
+            "\n".join(
+                [
+                    "[19:20:07] [main/INFO]: Found mod file \"[钠] sodium-neoforge-0.6.0-beta.1+mc1.21.jar\"",
+                    "\t\tSodium 0.6.0-beta.1+mc1.21 (sodium)",
+                    "[19:20:08] [main/ERROR]: at net.irisshaders.iris.Iris.<init>(Iris.java:10)",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        runtime.set_active_archive_file_map(
+            self.event,
+            {"模组列表.txt": modlist_path, "latest.log": latest_path},
+        )
+        runtime.set_active_primary_source_name(self.event, "crash-client.txt")
+        runtime.set_active_primary_content(
+            self.event,
+            "java.lang.NoSuchMethodError: net.caffeinemc.mods.sodium.api.VertexSerializerRegistry.registerSerializer\n"
+            "\tat net.irisshaders.iris.Iris.onRenderSystemInit(Iris.java:123)",
+        )
+
+        modlist_res = await registry.tool_read_archive_file(self.event, "模组列表.txt", max_chars=8000)
+        self.assertIn("RAW_MODLIST", modlist_res)
+        self.assertIn("LibX (1.21.1-6.0.6)", modlist_res)
+        self.assertGreater(len(modlist_res), 1000)
+
+        latest_res = await registry.tool_read_archive_file(self.event, "latest.log", max_chars=8000)
+        self.assertIn("Sodium 0.6.0-beta.1+mc1.21 (sodium)", latest_res)
+        self.assertIn("Iris.<init>", latest_res)
+
+    async def test_self_verify_rejects_empty_core_problem_and_keeps_draft(self):
+        self.registry.register_tools()
+        draft = "\n".join(
+            [
+                "核心问题：",
+                "缺少前置模组导致启动失败。",
+                "",
+                "关键证据：",
+                "- E1: Missing dependency foo",
+                "",
+                "解决步骤：",
+                "1. 安装 foo；依据：E1；可逆：备份 mods [风险：低] [端：Client]",
+                "",
+                "补充确认：",
+                "- 无",
+                "",
+                NETWORK_SEARCH_NOTICE,
+            ]
+        )
+
+        async def fake_llm_generate(**kwargs):
+            # Simulate malformed verify output with empty 核心问题 body
+            return SimpleNamespace(
+                completion_text="核心问题：\n\n关键证据：\n- E1: Missing dependency foo\n\n解决步骤：\n1. 安装 foo\n\n补充确认：\n- 无"
+            )
+
+        self.context.llm_generate = fake_llm_generate
+        service = AnalysisService(
+            self.context,
+            self.config_manager,
+            self.runtime,
+            DummyPromptManager(),
+            self.registry,
+            MetricsService(),
+        )
+        result = await service._self_verify_report(
+            event=self.event,
+            source_name="latest.log",
+            content="ERROR Missing dependency foo",
+            draft_report=draft,
+            analyze_provider_id="provider-a",
+            run_id="t-verify",
+        )
+        self.assertEqual(result, draft)
+
+    async def test_self_verify_recognizes_auto_linked_and_preserves_all_excerpts(self):
+        self.registry.register_tools()
+        draft = "\n".join(
+            [
+                "核心问题：",
+                "数据包注册表解析失败。",
+                "",
+                "关键证据：",
+                "- E1: Failed to load registries due to above errors",
+                "- E2: new/logs/latest.log 报告 Registry loading errors",
+                "",
+                "解决步骤：",
+                "1. 修复对应数据包；依据：E1、E2；可逆：先备份；[风险：低] [端：Client]",
+                "",
+                "补充确认：",
+                "- 无",
+            ]
+        )
+        captured_prompts: list[str] = []
+
+        async def fake_llm_generate(**kwargs):
+            captured_prompts.append(kwargs.get("prompt", ""))
+            return SimpleNamespace(completion_text=draft)
+
+        self.context.llm_generate = fake_llm_generate
+        service = AnalysisService(
+            self.context,
+            self.config_manager,
+            self.runtime,
+            DummyPromptManager(),
+            self.registry,
+            MetricsService(),
+        )
+
+        # Case A: Auto-linked latest.log embedded in content without manual tool excerpts
+        auto_linked_content = (
+            "java.lang.IllegalStateException: Failed to load registries due to above errors\n\n"
+            "--- [归档联动补充: new/logs/latest.log 前置核心报错] ---\n"
+            "Registry loading errors: broken_pack:item"
+        )
+        await service._self_verify_report(
+            event=self.event,
+            source_name="new/crash-reports/crash.txt",
+            content=auto_linked_content,
+            draft_report=draft,
+            analyze_provider_id="provider-a",
+            run_id="t-autolink-verify",
+        )
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertNotIn("本次未读取任何附加归档文件", captured_prompts[0])
+        self.assertIn("已自动联动读取: new/logs/latest.log", captured_prompts[0])
+
+        # Case B: 4 archive excerpts including one > 12000 chars are ALL preserved in verify prompt
+        long_tail_marker = "TAIL_MARKER_PAST_12000_CHARS"
+        long_excerpt = ("A" * 15000) + "\n" + long_tail_marker
+        self.runtime.record_archive_tool_excerpt(self.event, "extra1.log", long_excerpt)
+        self.runtime.record_archive_tool_excerpt(self.event, "extra2.log", "EXCERPT_TWO")
+        self.runtime.record_archive_tool_excerpt(self.event, "extra3.log", "EXCERPT_THREE")
+        self.runtime.record_archive_tool_excerpt(self.event, "extra4.log", "EXCERPT_FOUR")
+        await service._self_verify_report(
+            event=self.event,
+            source_name="crash.txt",
+            content="primary error content",
+            draft_report=draft,
+            analyze_provider_id="provider-a",
+            run_id="t-4excerpts",
+        )
+        self.assertEqual(len(captured_prompts), 2)
+        self.assertIn(long_tail_marker, captured_prompts[1])
+        self.assertIn("EXCERPT_FOUR", captured_prompts[1])
+
+    async def test_self_verify_rejects_truncated_and_dangling_citation_outputs(self):
+        self.registry.register_tools()
+        draft = "\n".join(
+            [
+                "核心问题：",
+                "缺少前置模组导致启动失败。",
+                "",
+                "关键证据：",
+                "- E1: Missing dependency foo",
+                "- E2: Actual version: [MISSING]",
+                "",
+                "解决步骤：",
+                "1. 安装 foo；依据：E1、E2；可逆：备份 mods [风险：低] [端：Client]",
+                "",
+                "补充确认：",
+                "- 请确认整合包版本",
+            ]
+        )
+        service = AnalysisService(
+            self.context,
+            self.config_manager,
+            self.runtime,
+            DummyPromptManager(),
+            self.registry,
+            MetricsService(),
+        )
+
+        # Subcase 1: Single-line truncated output must NOT overwrite complete draft
+        async def fake_truncated(**kwargs):
+            return SimpleNamespace(completion_text="核心问题：只返回一行")
+
+        self.context.llm_generate = fake_truncated
+        res_trunc = await service._self_verify_report(
+            event=self.event,
+            source_name="latest.log",
+            content="ERROR Missing dependency foo",
+            draft_report=draft,
+            analyze_provider_id="provider-a",
+            run_id="t-trunc",
+        )
+        self.assertEqual(res_trunc, draft)
+
+        # Subcase 2: Dangling E3 citation introduced by Pass 2 must NOT overwrite draft
+        async def fake_dangling(**kwargs):
+            return SimpleNamespace(
+                completion_text="\n".join(
+                    [
+                        "核心问题：",
+                        "缺少前置模组。",
+                        "",
+                        "关键证据：",
+                        "- E1: Missing dependency foo",
+                        "",
+                        "解决步骤：",
+                        "1. 安装 foo；依据：E1、E3；可逆：备份 mods [风险：低] [端：Client]",
+                        "",
+                        "补充确认：",
+                        "- 无",
+                    ]
+                )
+            )
+
+        self.context.llm_generate = fake_dangling
+        res_dangling = await service._self_verify_report(
+            event=self.event,
+            source_name="latest.log",
+            content="ERROR Missing dependency foo",
+            draft_report=draft,
+            analyze_provider_id="provider-a",
+            run_id="t-dangling",
+        )
+        self.assertEqual(res_dangling, draft)
+
+        # Subcase 3: Valid complete 4-section refined report with valid E1 citation IS accepted
+        valid_refined = "\n".join(
+            [
+                "核心问题：",
+                "缺少前置模组 foo 导致启动中止。",
+                "",
+                "关键证据：",
+                "- E1: Missing dependency foo",
+                "",
+                "解决步骤：",
+                "1. 安装 foo；依据：E1；可逆：备份 mods [风险：低] [端：Client]",
+                "",
+                "补充确认：",
+                "- 无",
+            ]
+        )
+
+        async def fake_valid(**kwargs):
+            return SimpleNamespace(completion_text=valid_refined)
+
+        self.context.llm_generate = fake_valid
+        res_valid = await service._self_verify_report(
+            event=self.event,
+            source_name="latest.log",
+            content="ERROR Missing dependency foo",
+            draft_report=draft,
+            analyze_provider_id="provider-a",
+            run_id="t-valid",
+        )
+        self.assertIn("缺少前置模组 foo 导致启动中止。", res_valid)
+
 
 if __name__ == "__main__":
     unittest.main()

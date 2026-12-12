@@ -425,6 +425,55 @@ class FacadeAndCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 1)
         self.assertIn("模板缺失", results[0].payload)
 
+    async def test_archive_auto_link_matches_instance_and_respects_limit(self):
+        import zipfile
+
+        hollow_crash = "\n".join(
+            [
+                "---- Minecraft Crash Report ----",
+                "Time: 2026-04-01 12:00:00",
+                "Description: mouseClicked event handler",
+                "java.lang.IllegalStateException: Failed to load registries due to above errors",
+                "\tat net.minecraft.class_7655.method_45121(class_7655.java:181)",
+            ]
+        )
+        old_latest = "[10:00:00] [main/ERROR]: Registry loading errors: OLD_INSTANCE_MARKER"
+        new_latest = "[12:00:00] [main/ERROR]: Registry loading errors: NEW_INSTANCE_MARKER"
+
+        # Case 1: Only old instance has latest.log -> must NOT cross-link into new/crash-reports/crash.txt
+        zip_cross = self.case_root / "cross_instance.zip"
+        with zipfile.ZipFile(zip_cross, "w") as zf:
+            zf.writestr("old/logs/latest.log", old_latest)
+            zf.writestr("new/crash-reports/crash-2026-04-01.txt", hollow_crash)
+        plugin_1 = LogAnalyzer(FakeContext(), {"read_archive_file_limit": 1})
+        res_cross = await plugin_1.coordinator.extract_from_archive(
+            zip_cross, self.case_root / "work_cross", run_id="t-cross"
+        )
+        self.assertNotIn("OLD_INSTANCE_MARKER", res_cross.content)
+        self.assertNotIn("归档联动补充", res_cross.content)
+
+        # Case 2: Both old and new instances have latest.log -> must link ONLY new/logs/latest.log
+        zip_both = self.case_root / "both_instances.zip"
+        with zipfile.ZipFile(zip_both, "w") as zf:
+            zf.writestr("old/logs/latest.log", old_latest)
+            zf.writestr("new/logs/latest.log", new_latest)
+            zf.writestr("new/crash-reports/crash-2026-04-01.txt", hollow_crash)
+        plugin_2 = LogAnalyzer(FakeContext(), {"read_archive_file_limit": 1})
+        res_both = await plugin_2.coordinator.extract_from_archive(
+            zip_both, self.case_root / "work_both", run_id="t-both"
+        )
+        self.assertIn("NEW_INSTANCE_MARKER", res_both.content)
+        self.assertNotIn("OLD_INSTANCE_MARKER", res_both.content)
+        self.assertIn("归档联动补充: new/logs/latest.log", res_both.content)
+
+        # Case 3: read_archive_file_limit=0 disables auto-linking even for same instance
+        plugin_0 = LogAnalyzer(FakeContext(), {"read_archive_file_limit": 0})
+        res_disabled = await plugin_0.coordinator.extract_from_archive(
+            zip_both, self.case_root / "work_limit0", run_id="t-limit0"
+        )
+        self.assertNotIn("NEW_INSTANCE_MARKER", res_disabled.content)
+        self.assertNotIn("归档联动补充", res_disabled.content)
+
 
 if __name__ == "__main__":
     unittest.main()

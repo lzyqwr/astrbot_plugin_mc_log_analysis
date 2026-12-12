@@ -145,7 +145,13 @@
     "description": "分析预算 / read_archive_file 最大调用次数",
     "type": "int",
     "default": 1,
-    "hint": "最终分析阶段最多额外读取压缩包内文件的次数；每次只能读取一个文件。"
+    "hint": "最终分析阶段最多额外读取压缩包内文件的次数；每次只能读取一个文件，设为 0 时同时禁用空壳崩溃报告自动联动读取 latest.log。"
+  },
+  "enable_self_verification": {
+    "description": "分析预算 / 启用二次证据自审校",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后在初稿分析完成后使用同一模型执行一次二次审校（额外增加 1 次模型调用与最多 90 秒等待），用于核对证据一致性与消除超证据断言；关闭可降低等待时间和成本。"
   },
   "tool_timeout_sec": {
     "description": "分析预算 / 单次工具调用超时",
@@ -160,7 +166,7 @@
   "tool_snippet_chars": {
     "description": "分析预算 / 工具结果截断长度",
     "type": "int",
-    "default": 600,
+    "default": 2400,
     "hint": "工具返回结果在送入模型前会被截断到该字符数。"
   },
   "max_input_file_bytes": {
