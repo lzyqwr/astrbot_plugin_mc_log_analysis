@@ -70,6 +70,7 @@ class LogAnalyzer(Star):
             self.privacy_service,
             self.extraction_domain,
             self.result_cache,
+            token_stats=self.token_stats,
         )
         self.analysis_service = AnalysisService(
             self.context,
@@ -201,6 +202,7 @@ class LogAnalyzer(Star):
         yield result
 
     async def terminate(self):
+        await self.http_adapter.close()
         await self.runtime.stop_all_debug_captures()
         self.runtime.uninstall_record_factory()
         logger.info("[mc_log] 插件已停止")

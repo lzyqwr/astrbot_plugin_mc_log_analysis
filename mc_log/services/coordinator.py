@@ -214,6 +214,7 @@ class Coordinator:
             if cand_path == selected:
                 selected_full_rel_key = rel_key
                 break
+        auto_linked_files: list[str] = []
         # Auto-augment hollow crash reports that explicitly defer root cause to earlier logs (e.g. latest.log)
         read_archive_limit = max(0, int(self.config_manager.get().get("read_archive_file_limit", 1)))
         if (
@@ -272,6 +273,7 @@ class Coordinator:
                             + f"\n\n--- [归档联动补充: {latest_rel} 前置核心报错] ---\n"
                             + clipped_latest
                         )
+                        auto_linked_files.append(latest_rel)
                         logger.info(
                             f"[mc_log][{run_id}] 检测到空壳崩溃报告指向前置错误，已自动联动附加 {latest_rel} ({len(clipped_latest)} chars)"
                         )
@@ -284,6 +286,7 @@ class Coordinator:
             source_name=selected_rel_key,
             strategy=strategy,
             archive_file_map=archive_file_map,
+            auto_linked_files=auto_linked_files,
         )
 
     @staticmethod
@@ -497,6 +500,10 @@ class Coordinator:
                                 self.runtime.set_active_primary_source_name(
                                     event, extraction_result.source_name
                                 )
+                                if hasattr(self.runtime, "set_active_auto_linked_files"):
+                                    self.runtime.set_active_auto_linked_files(
+                                        event, extraction_result.auto_linked_files
+                                    )
                                 available_archive_files = sorted(
                                     extraction_result.archive_file_map.keys()
                                 )

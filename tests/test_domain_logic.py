@@ -1861,10 +1861,26 @@ class DomainLogicTests(unittest.TestCase):
         self.assertIn("enable_self_verification", schema)
         self.assertEqual(schema["enable_self_verification"]["type"], "bool")
         self.assertEqual(schema["enable_self_verification"]["default"], True)
-        self.assertEqual(schema["tool_snippet_chars"]["default"], 2400)
+        self.assertEqual(schema["read_archive_file_limit"]["default"], 1)
+        self.assertEqual(schema["tool_snippet_chars"]["default"], 4000)
+        self.assertEqual(schema["github_token"]["type"], "string")
+        self.assertEqual(schema["github_token"]["default"], "")
+        self.assertEqual(schema["curseforge_api_key"]["type"], "string")
+        self.assertEqual(schema["curseforge_api_key"]["default"], "")
         loaded = ConfigManager({}).get()
         self.assertTrue(loaded["enable_self_verification"])
-        self.assertEqual(loaded["tool_snippet_chars"], 2400)
+        self.assertEqual(loaded["read_archive_file_limit"], 1)
+        self.assertEqual(loaded["tool_snippet_chars"], 4000)
+        self.assertEqual(loaded["github_token"], "")
+        self.assertEqual(loaded["curseforge_api_key"], "")
+
+        # Ensure reserved tool credentials (including CurseForge '$' keys) are redacted by PrivacyService
+        privacy = PrivacyService()
+        snap = '{"github_token": "ghp_1234567890abcdef1234", "curseforge_api_key": "$2a$10$abcdefghijklmnopqrstuvwxyz123456"}'
+        clean = privacy.sanitize_for_persistence(snap)
+        self.assertNotIn("ghp_1234567890", clean)
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz", clean)
+        self.assertEqual(clean.count("<TOKEN>"), 2)
 
 
 if __name__ == "__main__":

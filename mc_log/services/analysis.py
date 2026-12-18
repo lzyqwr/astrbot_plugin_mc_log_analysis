@@ -359,7 +359,22 @@ class AnalysisService:
                 "available_files": "\n".join(available_archive_files or []),
             },
         )
-        user_prompt = user_prompt + "\n\n" + self.tool_registry.build_available_files_prompt_block(available_archive_files or [])
+        active_file_map = (
+            self.runtime.get_active_archive_file_map(event)
+            if hasattr(self.runtime, "get_active_archive_file_map")
+            else None
+        )
+        active_auto_linked = (
+            self.runtime.get_active_auto_linked_files(event)
+            if hasattr(self.runtime, "get_active_auto_linked_files")
+            else set()
+        )
+        user_prompt = user_prompt + "\n\n" + self.tool_registry.build_available_files_prompt_block(
+            available_archive_files or [],
+            file_map=active_file_map,
+            primary_source=source_name,
+            auto_linked=active_auto_linked,
+        )
         tool_failed = False
         tool_failure_reason = ""
         tool_names = []
@@ -485,6 +500,13 @@ class AnalysisService:
                         run_id=run_id,
                         deadline=deadline,
                     )
+                used_external_tools = bool(
+                    self.runtime.get_external_tool_excerpts(event)
+                    if hasattr(self.runtime, "get_external_tool_excerpts")
+                    else []
+                )
+                if used_external_tools and text.startswith("核心问题：") and NETWORK_SEARCH_NOTICE not in text:
+                    text = text.rstrip() + "\n\n" + NETWORK_SEARCH_NOTICE
                 logger.info(f"[mc_log][{run_id}] 最终分析返回: chars={len(text)}")
                 if tool_failed:
                     logger.info(f"[mc_log][{run_id}] 工具失败降级原因: {tool_failure_reason}")
@@ -515,6 +537,13 @@ class AnalysisService:
             if hasattr(self.runtime, "get_archive_tool_excerpts")
             else []
         )
+        ext_excerpts = (
+            self.runtime.get_external_tool_excerpts(event)
+            if hasattr(self.runtime, "get_external_tool_excerpts")
+            else []
+        )
+        if ext_excerpts:
+            had_network_notice = True
         auto_linked_files = re.findall(
             r"---\s*\[归档联动补充:\s*([^\]]+?)\s+前置核心报错\]\s*---",
             content,
@@ -525,6 +554,9 @@ class AnalysisService:
             if "...[中间内容已省略" in snippet:
                 evidence_was_truncated = True
             extra_blocks.append(f"--- [已读取附加归档文件: {fname}] ---\n{snippet}")
+        ext_blocks = []
+        for label, snippet in ext_excerpts:
+            ext_blocks.append(f"--- [外部联网核验工具结果: {label}] ---\n{snippet}")
         if len(content) > 80000:
             evidence_was_truncated = True
             evidence_blob = (
@@ -536,12 +568,18 @@ class AnalysisService:
             evidence_blob = content
         if extra_blocks:
             evidence_blob = evidence_blob + "\n\n" + "\n\n".join(extra_blocks)
+        if ext_blocks:
+            evidence_blob = (
+                evidence_blob
+                + "\n\n【外部联网工具返回参考（仅供核对修复版本与社区线索，不可混同为本地日志或附加归档文件）】\n"
+                + "\n\n".join(ext_blocks)
+            )
 
         verify_system = (
             "你是 Minecraft 崩溃诊断严格审校员。请对照原始提取日志与（如有）已读取的附加归档内容，审校并修订初稿报告，消除超证据断言、漏读与自相矛盾。\n"
             "必须逐条检查并修正：\n"
             "1. 反超证据断言与忠实引用：删除或收敛一切日志未直接证明的因果断定（包括把原生/图形/OOM/缺类崩溃硬定为单一模组第一责任、无直接证据断定堆内存上限挤压非堆内存、把非致命网络/资源警告写成崩溃根因、把相邻日志行直接等同于已证实元凶、或断定缺失类必然源于文件未安装而非版本/兼容冲突）；若原文报错明确给出并列可能（如 `A or B`）或原生栈在 `jvm.dll` 下方还包含 `ucrtbase.dll`/`KERNEL32.DLL`/`ntdll.dll` 等系统 DLL 帧，必须如实完整保留，严禁擅自简化为单一情形或写“Native frames 全为 jvm.dll”；提取文本中形如 `...[提取器已折叠/已省略/已截断]...` 的标记是提取器压缩所致，绝不可误称为“原始日志未记录/未知”；涉及语法/URI 报错且带位置索引（如 `at index N`）时，严格对应实际非法字符，不得无依据断言中文或空格非法；无法证实的成因须标为“待核实可能”或将核心问题标为 `UNCERTAIN`。\n"
-            "2. 反漏读与证据来源核对：严格核对主日志与已读取的附加归档内容（含显卡/驱动、模组具体版本、启动器窗口状态与进程返回值/退出码、前置已安装与缺前置矛盾等），若日志已明确提供则必须如实写入，并删除“补充确认”中重复索要或“日志未提供”的说法；注意区分启动器历史旧会话日志与当前崩溃实例；若本次并未读取任何附加归档文件，严禁在报告中出现“从附加归档确认/已核对附加归档”等虚假来源表述。\n"
+            "2. 反漏读与证据来源核对：严格核对主日志与已读取的附加归档内容（含显卡/驱动、模组具体版本、启动器窗口状态与进程返回值/退出码、前置已安装与缺前置矛盾等），若日志已明确提供则必须如实写入，并删除“补充确认”中重复索要或“日志未提供”的说法；注意区分启动器历史旧会话日志与当前崩溃实例；若本次并未读取任何附加归档文件，严禁在报告中出现“从附加归档确认/已核对附加归档”等虚假来源表述；若下方附有外部联网工具（`search_mc_sites`/`check_mod_fix_status`）结果，可用于核对初稿引用的修复版本与社区线索，但不得将外部工具结论误称为本地日志或附加归档内容。\n"
             "3. 区分阻断项与步骤优先级：仅在模组加载/依赖校验阶段明确导致启动中止的才可称为“阻断项”；若某错误发生后游戏/加载流程仍继续向后运行，只属于独立前期非致命异常，不得称其为独立阻断项。严禁仅凭模组 jar 文件名中含 `neoforge`/`fabric` 字样就断定存在跨加载器不兼容。解决步骤必须按证据强度与影响面排序：直接出现在崩溃堆栈/注册表校验中的致命异常与 Mixin、核心基础组件与加载器核查永远排在首位，次要单模组附带警告或无直接异常支撑的环境猜想不可排在前面。\n"
             "4. 证据编号、参数与高风险严谨性：`解决步骤` 中引用的所有 `E?` 编号必须全部在 `关键证据`（最多4条）中真实存在，禁止引用不存在的 E5/E6；严禁把启动器 `<版本名>.json` 元数据清单当成崩溃报告；涉及删除/清除实体、区块或修改存档的步骤必须明确要求先备份存档；若建议切换 Java 版本对照测试，须提醒同步检查当前 JVM 参数是否含仅限新版 Java 的专有开关；多依赖约束须保留完整推荐版本及所有独立阻断项；若日志同时存在独立的早期异常与后期原生崩溃，须分别客观说明，不强行串联因果。\n"
             "5. 严格保持 4 段固定输出结构（`核心问题：`、`关键证据：`、`解决步骤：`、`补充确认：`），不要使用 `#`、代码块或额外说明；四个段落均不可留空（若确实无需补充确认，可在 `补充确认：` 下写“无”）；每条步骤保留依据（E?）、可逆性、风险等级和端区分。若初稿已准确无误，可直接输出精炼一致的最终版本。"

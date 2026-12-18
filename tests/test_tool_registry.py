@@ -208,13 +208,13 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
         result = await self.registry.tool_search_mc_sites(self.event, "sodium crash")
 
         self.assertIn("[tool:mc_sites]", result)
-        self.assertIn("【去重统计】原始结果 3 条，去重后 1 条，移除重复 2 条。", result)
+        self.assertIn("【去重统计】原始结果 2 条，去重后 1 条，移除重复 1 条。", result)
         self.assertIn("【GitHub Issues】成功：原始 1 条，去重后 1 条", result)
         self.assertIn("example/mod#12 [open] Sodium crash on launch", result)
-        self.assertIn("also seen in: Minecraft Forum, Modrinth", result)
-        self.assertIn("【Minecraft Forum】成功：原始 1 条，去重后 0 条", result)
-        self.assertIn("该站点结果已被更高优先级来源去重。", result)
+        self.assertIn("also seen in: Modrinth", result)
+        self.assertNotIn("Minecraft Forum", result)
         self.assertIn("【Modrinth】成功：原始 1 条，去重后 0 条", result)
+        self.assertIn("该站点结果已被更高优先级来源去重。", result)
         self.assertNotIn("This PR should be filtered", result)
 
     async def test_search_mc_sites_handles_failure_and_empty(self):
@@ -244,7 +244,7 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
         result = await self.registry.tool_search_mc_sites(self.event, "ferritecore")
 
         self.assertIn("【GitHub Issues】失败：github offline", result)
-        self.assertIn("【Minecraft Forum】无结果", result)
+        self.assertNotIn("Minecraft Forum", result)
         self.assertIn("【Modrinth】成功：原始 1 条，去重后 1 条", result)
         self.assertIn("FerriteCore fix", result)
 
@@ -257,14 +257,25 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("没有可读取的压缩包文件", result)
 
     async def test_read_archive_file_primary_source_and_limit(self):
-        path = self.case_root / "latest.log"
-        path.write_text("hello", encoding="utf-8")
-        self.runtime.set_active_archive_file_map(self.event, {"logs/latest.log": path})
+        primary = self.case_root / "latest.log"
+        primary.write_text("hello", encoding="utf-8")
+        secondary = self.case_root / "debug.log"
+        secondary.write_text("[00:10:02] [main/ERROR]: secondary clue", encoding="utf-8")
+        third = self.case_root / "pcl.txt"
+        third.write_text("third file", encoding="utf-8")
+        self.runtime.set_active_archive_file_map(
+            self.event,
+            {"logs/latest.log": primary, "logs/debug.log": secondary, "pcl.txt": third},
+        )
         self.runtime.set_active_primary_source_name(self.event, "latest.log")
+        # Requesting the primary file must NOT consume the read_archive_file_limit=1 quota
         result = await self.registry.tool_read_archive_file(self.event, "logs/latest.log")
         self.assertIn("无需重复读取", result)
-        second = await self.registry.tool_read_archive_file(self.event, "logs/latest.log")
-        self.assertIn("调用次数已达上限", second)
+        sec_res = await self.registry.tool_read_archive_file(self.event, "logs/debug.log")
+        self.assertIn("secondary clue", sec_res)
+        # Only after reading a non-primary file should the next call hit the limit
+        third_res = await self.registry.tool_read_archive_file(self.event, "pcl.txt")
+        self.assertIn("调用次数已达上限", third_res)
 
     async def test_read_archive_file_binary(self):
         path = self.case_root / "bin.dat"
@@ -930,6 +941,527 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
             run_id="t-valid",
         )
         self.assertIn("缺少前置模组 foo 导致启动中止。", res_valid)
+
+    async def test_search_mc_sites_relaxes_query_uses_repo_hint_and_fetches_comments(self):
+        seen_urls: list[str] = []
+
+        async def fake_get_json(url, timeout, headers=None):
+            seen_urls.append(url)
+            if "api.modrinth.com/v2/search" in url:
+                return {
+                    "hits": [
+                        {
+                            "title": "Iris Shaders",
+                            "slug": "iris",
+                            "project_id": "proj-iris",
+                            "project_type": "mod",
+                            "description": "Modern shaders mod.",
+                            "display_categories": ["fabric", "neoforge"],
+                            "versions": ["1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.4", "1.21.1"],
+                        }
+                    ]
+                }
+            if "api.modrinth.com/v2/project/proj-iris" in url:
+                return {"id": "proj-iris", "slug": "iris", "issues_url": "https://github.com/IrisShaders/Iris/issues"}
+            if "api.github.com/search/issues" in url:
+                # Must not use sort=updated
+                self.assertNotIn("sort=updated", url)
+                if "IrisShaders" in url:
+                    return {
+                        "items": [
+                            {
+                                "html_url": "https://github.com/IrisShaders/Iris/issues/2501",
+                                "title": "NoSuchMethodError VertexSerializerRegistry on Sodium 0.6",
+                                "body": "### What happened?\n<!-- template -->\n- [x] I searched\nCrashes with VertexSerializerRegistry.registerSerializer on NeoForge 1.21.1.",
+                                "repository_url": "https://api.github.com/repos/IrisShaders/Iris",
+                                "number": 2501,
+                                "state": "closed",
+                                "state_reason": "completed",
+                                "comments": 3,
+                                "labels": [{"name": "bug"}],
+                            }
+                        ]
+                    }
+                return {"items": []}
+            if "api.github.com/repos/IrisShaders/Iris/issues/2501/comments" in url:
+                return [
+                    {"user": {"login": "bot[bot]", "type": "Bot"}, "body": "Automated greeting message long enough."},
+                    {"user": {"login": "user1", "type": "User"}, "body": "me too"},
+                    {
+                        "user": {"login": "IMS212", "type": "User"},
+                        "author_association": "OWNER",
+                        "body": "Fixed in Iris 1.8.0-beta.6! Please update both Iris and Sodium to 0.6.0-beta.2+.",
+                        "reactions": {"+1": 12},
+                    },
+                ]
+            raise AssertionError(f"unexpected url: {url}")
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_get_json)
+        res = await self.registry.tool_search_mc_sites(
+            self.event,
+            "Iris 1.8.0-beta.4 VertexSerializerRegistry registerSerializer NoSuchMethodError Sodium 1.21.1",
+        )
+        # Modrinth search receives short mod name, not full stacktrace
+        mod_search_urls = [u for u in seen_urls if "api.modrinth.com/v2/search" in u]
+        self.assertTrue(mod_search_urls and "VertexSerializerRegistry" not in mod_search_urls[0])
+        # Official repo hint was queried & newest Modrinth version (1.21.1) kept instead of oldest 1.16.5
+        self.assertIn("IrisShaders/Iris#2501 [closed/completed]", res)
+        self.assertIn("[维护者] Fixed in Iris 1.8.0-beta.6", res)
+        self.assertNotIn("Automated greeting", res)
+        self.assertIn("1.21.1", res)
+        self.assertNotIn("1.16.5", res)
+        # External tool excerpt was recorded for Pass-2 self-verification
+        ext = self.runtime.get_external_tool_excerpts(self.event)
+        self.assertEqual(len(ext), 1)
+        self.assertIn("Iris 1.8.0-beta.6", ext[0][1])
+
+    async def test_check_mod_fix_status_normalized_anchor_semver_fallback_and_generic_guard(self):
+        self.context.provider_ids.add("provider-a")
+        self.config_manager.set_raw_config({"analyze_select_provider": "provider-a", "tool_timeout_sec": 30})
+        self.config_manager.reload()
+        mfs = self.registry.mod_fix_status_service
+
+        # Normalized anchoring handles MC/loader prefixes & suffixes
+        self.assertEqual(mfs.normalize_version_core("1.20.1-1.7.0", "1.20.1", "forge"), "1.7.0")
+        self.assertEqual(mfs.normalize_version_core("1.8.0-beta.4+1.21.1-neoforge", "1.21.1", "neoforge"), "1.8.0-beta.4")
+        self.assertEqual(mfs.normalize_version_core("2.27.0+neoforge-1.21.1", "1.21.1", "neoforge"), "2.27.0")
+        self.assertEqual(mfs.normalize_version_core("14.27-ForgeV3", "1.21.1", "neoforge"), "14.27")
+        self.assertLess(mfs.parse_version_key("1.8.0-beta.4"), mfs.parse_version_key("1.8.0"))
+        self.assertLess(mfs.parse_version_key("1.1.4"), mfs.parse_version_key("1.1.4-hotfix"))
+        self.assertEqual(mfs.acronym_sig("Timeless and Classics Zero"), "tacz")
+
+        # Concrete method/exception changelog must NOT be capped as generic bug fix
+        self.assertFalse(mfs.only_generic_evidence("Fixed NullPointerException in Stinky.doMovement"))
+        self.assertFalse(mfs.only_generic_evidence("Fixed crash in UseAnim (#412)"))
+        self.assertTrue(mfs.only_generic_evidence("Bug fixes and compatibility improvements."))
+
+        # End-to-end: Oculus 1.7.0 matches 1.20.1-1.7.0 and checks 1.20.1-1.8.0
+        oculus_versions = [
+            {
+                "id": "v180",
+                "project_id": "p-oculus",
+                "version_number": "1.20.1-1.8.0",
+                "date_published": "2026-06-01T00:00:00Z",
+                "loaders": ["forge"],
+                "game_versions": ["1.20.1"],
+                "changelog": "Fixed MixinSodiumGameOptions writeToDisk crash with newer Embeddium/Rubidium.",
+            },
+            {
+                "id": "v170",
+                "project_id": "p-oculus",
+                "version_number": "1.20.1-1.7.0",
+                "date_published": "2026-04-01T00:00:00Z",
+                "loaders": ["forge"],
+                "game_versions": ["1.20.1"],
+                "changelog": "Old release.",
+            },
+        ]
+
+        async def fake_get_json(url, timeout, headers=None):
+            if "api.modrinth.com/v2/project/p-oculus/version" in url:
+                return oculus_versions
+            if "api.modrinth.com/v2/project/oculus" in url:
+                return {"id": "p-oculus", "slug": "oculus", "title": "Oculus", "loaders": ["forge"], "game_versions": ["1.20.1"]}
+            raise AssertionError(f"unexpected url: {url}")
+
+        async def fake_llm(**kwargs):
+            return SimpleNamespace(
+                completion_text=json.dumps(
+                    {
+                        "fix_status": "fixed_likely",
+                        "update_recommendation": "recommend_update",
+                        "evidence": [{"evidence_id": "M1", "quote": "Fixed MixinSodiumGameOptions writeToDisk", "why_related": "同方法崩溃"}],
+                        "reasoning": "1.8.0 修复了 writeToDisk 崩溃。",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_get_json)
+        self.context.llm_generate = fake_llm
+        raw = await self.registry.tool_check_mod_fix_status(
+            self.event, "MixinSodiumGameOptions writeToDisk crash", "1.20.1", "forge", [{"name": "Oculus", "version": "1.7.0", "mod_id": "oculus"}]
+        )
+        data = json.loads(raw)
+        r0 = data["results"][0]
+        self.assertEqual(r0["anchor_method"], "normalized")
+        self.assertEqual(r0["latest_version"], "1.20.1-1.8.0")
+        self.assertEqual(r0["fix_status"], "fixed_likely")
+        self.assertEqual(r0["update_recommendation"], "recommend_update")
+
+    async def test_check_mod_fix_status_supports_github_only_and_curseforge_fallback(self):
+        self.context.provider_ids.add("provider-a")
+        self.config_manager.set_raw_config(
+            {"analyze_select_provider": "provider-a", "tool_timeout_sec": 30, "curseforge_api_key": "$2a$10$dummykeyvalue123456"}
+        )
+        self.config_manager.reload()
+
+        async def fake_get_json(url, timeout, headers=None):
+            if "api.modrinth.com/v2/project/" in url:
+                raise RuntimeError("404")
+            if "api.modrinth.com/v2/search" in url:
+                return {"hits": []}
+            if "api.curseforge.com/v1/mods/search" in url:
+                self.assertEqual(headers.get("x-api-key"), "$2a$10$dummykeyvalue123456")
+                return {
+                    "data": [
+                        {
+                            "id": 999111,
+                            "slug": "timeless-and-classics-zero",
+                            "name": "Timeless and Classics Zero",
+                            "links": {"websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/timeless-and-classics-zero"},
+                        }
+                    ]
+                }
+            if "api.curseforge.com/v1/mods/999111/files/5552/changelog" in url:
+                return {"data": "<p>Fixed GL_FRAMEBUFFER_UNSUPPORTED in RenderHelper.enableItemEntityStencilTest.</p>"}
+            if "api.curseforge.com/v1/mods/999111/files" in url:
+                return {
+                    "data": [
+                        {"id": 5552, "displayName": "tacz-1.20.1-1.1.6-all.jar", "fileName": "tacz-1.20.1-1.1.6-all.jar", "fileDate": "2026-06-01T00:00:00Z"},
+                        {"id": 5551, "displayName": "tacz-1.20.1-1.1.4-hotfix-all.jar", "fileName": "tacz-1.20.1-1.1.4-hotfix-all.jar", "fileDate": "2026-04-01T00:00:00Z"},
+                    ]
+                }
+            raise AssertionError(f"unexpected url: {url}")
+
+        async def fake_llm(**kwargs):
+            return SimpleNamespace(
+                completion_text=json.dumps(
+                    {
+                        "fix_status": "fixed_likely",
+                        "update_recommendation": "recommend_update",
+                        "evidence": [{"evidence_id": "C1", "quote": "Fixed GL_FRAMEBUFFER_UNSUPPORTED", "why_related": "完全匹配"}],
+                        "reasoning": "1.1.6 修复了帧缓冲异常。",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_get_json)
+        self.context.llm_generate = fake_llm
+        raw = await self.registry.tool_check_mod_fix_status(
+            self.event, "GL_FRAMEBUFFER_UNSUPPORTED", "1.20.1", "forge", [{"name": "TaCZ", "version": "1.1.4-hotfix", "mod_id": "tacz"}]
+        )
+        r0 = json.loads(raw)["results"][0]
+        self.assertEqual(r0["resolved_source"]["source"], "curseforge")
+        self.assertEqual(r0["fix_status"], "fixed_likely")
+
+        # Also test GitHub-only mod when curseforge key is empty
+        self.config_manager.set_raw_config({"analyze_select_provider": "provider-a", "tool_timeout_sec": 30, "github_token": "ghp_testtoken123"})
+        self.config_manager.reload()
+
+        async def fake_gh_only(url, timeout, headers=None):
+            if "api.modrinth.com/v2/project/" in url:
+                raise RuntimeError("404")
+            if "api.modrinth.com/v2/search" in url:
+                return {"hits": []}
+            if "api.github.com/repos/org/ghmod/releases" in url:
+                self.assertEqual(headers.get("Authorization"), "Bearer ghp_testtoken123")
+                return [
+                    {
+                        "id": 2,
+                        "tag_name": "v1.2.0",
+                        "name": "v1.2.0",
+                        "published_at": "2026-06-01T00:00:00Z",
+                        "html_url": "https://github.com/org/ghmod/releases/tag/v1.2.0",
+                        "body": "Fixed NullPointerException in GhHandler.tick",
+                        "assets": [{"name": "ghmod-1.20.1-forge-1.2.0.jar"}],
+                    },
+                    {
+                        "id": 1,
+                        "tag_name": "v1.3.0-fabric",
+                        "name": "v1.3.0 Fabric",
+                        "published_at": "2026-07-01T00:00:00Z",
+                        "body": "Fabric only release.",
+                        "assets": [{"name": "ghmod-1.21.1-fabric-1.3.0.jar"}],
+                    },
+                ]
+            raise AssertionError(f"unexpected url: {url}")
+
+        async def fake_llm_gh(**kwargs):
+            self.assertNotIn("Fabric only release", kwargs["prompt"])
+            return SimpleNamespace(
+                completion_text=json.dumps(
+                    {
+                        "fix_status": "fixed_likely",
+                        "update_recommendation": "recommend_update",
+                        "evidence": [{"evidence_id": "G1", "quote": "Fixed NullPointerException in GhHandler.tick", "why_related": "匹配"}],
+                        "reasoning": "v1.2.0 修复了 GhHandler.tick 空指针。",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_gh_only)
+        self.context.llm_generate = fake_llm_gh
+        raw_gh = await self.registry.tool_check_mod_fix_status(
+            self.event,
+            "GhHandler.tick NPE",
+            "1.20.1",
+            "forge",
+            [{"name": "GhMod", "version": "1.1.0", "source_url": "https://github.com/org/ghmod"}],
+        )
+        r_gh = json.loads(raw_gh)["results"][0]
+        self.assertEqual(r_gh["resolved_source"]["source"], "github")
+        self.assertEqual(r_gh["fix_status"], "fixed_likely")
+
+    async def test_read_archive_file_keyword_search_head_tail_and_pass2_external_evidence(self):
+        cfg = ConfigManager({"read_archive_file_limit": 2, "tool_snippet_chars": 4000})
+        reg = ToolRegistry(self.context, cfg, self.runtime, self.file_adapter, self.http_adapter, self.privacy, self.extraction_domain)
+        big_debug = self.case_root / "debug.log"
+        lines = [f"[00:00:00] [main/DEBUG]: filler {i}" for i in range(100)]
+        lines.append("[00:01:00] [main/INFO]: TARGET_MOD_CLUE version=1.2.3")
+        lines.extend(f"[00:02:00] [main/DEBUG]: tail filler {i}" for i in range(100))
+        big_debug.write_text("\n".join(lines), encoding="utf-8")
+
+        long_modlist = self.case_root / "mod_list.txt"
+        long_modlist.write_text("HEAD_MARKER\n" + ("X" * 2000) + "\nTAIL_MARKER\n", encoding="utf-8")
+
+        self.runtime.set_active_archive_file_map(
+            self.event, {"logs/debug.log": big_debug, "mod_list.txt": long_modlist}
+        )
+        kw_res = await reg.tool_read_archive_file(self.event, "logs/debug.log", max_chars=5000, keyword="TARGET_MOD_CLUE")
+        self.assertIn("KEYWORD(TARGET_MOD_CLUE)", kw_res)
+        self.assertIn("L101: [00:01:00] [main/INFO]: TARGET_MOD_CLUE version=1.2.3", kw_res)
+
+        ht_res = await reg.tool_read_archive_file(self.event, "mod_list.txt", max_chars=1200)
+        self.assertIn("HEAD_MARKER", ht_res)
+        self.assertIn("TAIL_MARKER", ht_res)
+        self.assertIn("中间内容已省略", ht_res)
+
+        # Pass-2 receives external_tool_excerpts WITHOUT confusing them with attached archive files
+        ev2 = FakeEvent(message_id="ext-verify-mid")
+        self.runtime.record_external_tool_excerpt(ev2, "check_mod_fix_status(1.20.1/forge)", "Oculus 1.8.0 fixed writeToDisk")
+        captured: list[str] = []
+        draft = "核心问题：\n问题。\n\n关键证据：\n- E1: err\n\n解决步骤：\n1. 升级；依据：E1；可逆：备份\n\n补充确认：\n- 无"
+
+        async def fake_verify(**kwargs):
+            captured.append(kwargs["prompt"])
+            return SimpleNamespace(completion_text=draft)
+
+        self.context.llm_generate = fake_verify
+        svc = AnalysisService(self.context, cfg, self.runtime, DummyPromptManager(), reg, MetricsService())
+        await svc._self_verify_report(ev2, "latest.log", "ERROR err", draft, "provider-a", run_id="t-ext")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("外部联网核验工具结果: check_mod_fix_status(1.20.1/forge)", captured[0])
+        self.assertIn("Oculus 1.8.0 fixed writeToDisk", captured[0])
+        self.assertIn("本次未读取任何附加归档文件", captured[0])
+
+    async def test_read_archive_file_quota_protection_and_file_size_tags(self):
+        primary = self.case_root / "crash.txt"
+        primary.write_text("crash body", encoding="utf-8")
+        linked = self.case_root / "latest.log"
+        linked.write_text("line1\nDEEP_CLUE_IN_LINKED\nline3\n", encoding="utf-8")
+        empty = self.case_root / "empty.log"
+        empty.write_text("", encoding="utf-8")
+        big = self.case_root / "debug.log"
+        big.write_text("A" * (300 * 1024), encoding="utf-8")
+
+        fmap = {
+            "crash-reports/crash.txt": primary,
+            "logs/latest.log": linked,
+            "logs/empty.log": empty,
+            "logs/debug.log": big,
+        }
+        self.runtime.set_active_archive_file_map(self.event, fmap)
+        self.runtime.set_active_primary_source_name(self.event, "crash.txt")
+        self.runtime.set_active_auto_linked_files(self.event, ["logs/latest.log"])
+
+        block = self.registry.build_available_files_prompt_block(
+            sorted(fmap.keys()),
+            file_map=fmap,
+            primary_source="crash.txt",
+            auto_linked={"logs/latest.log"},
+        )
+        self.assertIn("主日志-无需重读", block)
+        self.assertIn("已自动联动-可用keyword深搜", block)
+        self.assertIn("空文件-勿读", block)
+        self.assertIn("大文件-建议传keyword", block)
+        self.assertIn("0 B", block)
+        self.assertIn("300.0 KB", block)
+
+        # Empty file, full re-read of auto-linked file, and 2 zero-hit keyword probes must NOT consume limit=1
+        r_empty = await self.registry.tool_read_archive_file(self.event, "logs/empty.log")
+        self.assertIn("空文件", r_empty)
+        r_linked_full = await self.registry.tool_read_archive_file(self.event, "logs/latest.log")
+        self.assertIn("已在本", r_linked_full)
+        r_miss1 = await self.registry.tool_read_archive_file(self.event, "logs/latest.log", keyword="NO_SUCH_1")
+        self.assertIn("未消耗正式读取次数", r_miss1)
+        r_miss2 = await self.registry.tool_read_archive_file(self.event, "logs/latest.log", keyword="NO_SUCH_2")
+        self.assertIn("未消耗正式读取次数", r_miss2)
+        # Actual keyword hit on auto-linked file succeeds and consumes the 1/1 quota
+        r_hit = await self.registry.tool_read_archive_file(self.event, "logs/latest.log", keyword="DEEP_CLUE_IN_LINKED")
+        self.assertIn("DEEP_CLUE_IN_LINKED", r_hit)
+        r_over = await self.registry.tool_read_archive_file(self.event, "logs/debug.log")
+        self.assertIn("调用次数已达上限", r_over)
+
+    async def test_http_cache_and_github_rate_limit_short_circuit(self):
+        # 1. TTL cache avoids duplicate network fetches & separates auth/anon keys
+        adapter = HttpToolAdapter(self.config_manager, self.privacy)
+        calls = 0
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+            async def text(self, errors="replace"):
+                return '{"ok": true}'
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                pass
+
+        class FakeSession:
+            closed = False
+            def get(self, url, headers=None, timeout=None):
+                nonlocal calls
+                calls += 1
+                return FakeResp()
+            async def close(self):
+                self.closed = True
+
+        fake_session = FakeSession()
+        adapter._get_session = AsyncMock(return_value=fake_session)
+        adapter._session = fake_session
+        r1 = await adapter.http_get_json("https://api.modrinth.com/v2/project/sodium", 10)
+        r2 = await adapter.http_get_json("https://api.modrinth.com/v2/project/sodium", 10)
+        r3 = await adapter.http_get_json("https://api.modrinth.com/v2/project/sodium", 10, headers={"Authorization": "Bearer x"})
+        self.assertEqual(r1, {"ok": True})
+        self.assertEqual(r2, {"ok": True})
+        self.assertEqual(r3, {"ok": True})
+        self.assertEqual(calls, 2)
+        await adapter.close()
+        self.assertTrue(fake_session.closed)
+
+        # 2. GitHub 429 triggers friendly hint & short-circuits subsequent GitHub search calls in same event
+        gh_calls = 0
+
+        class RateLimitError(RuntimeError):
+            status = 429
+
+        async def fake_rl(url, timeout, headers=None):
+            nonlocal gh_calls
+            if "api.modrinth.com" in url:
+                return {"hits": []}
+            if "api.github.com" in url:
+                gh_calls += 1
+                raise RateLimitError("API rate limit exceeded")
+            return {}
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_rl)
+        res1 = await self.registry.tool_search_mc_sites(self.event, "someuniqueid123 crash")
+        self.assertIn("github_token", res1)
+        self.assertEqual(gh_calls, 1)
+        res2 = await self.registry.tool_search_mc_sites(self.event, "anotheruniqueid456 crash")
+        self.assertIn("已跳过重复请求", res2)
+        self.assertEqual(gh_calls, 1)
+
+    async def test_mod_fix_status_deps_wrong_build_token_stats_and_no_event_kwarg(self):
+        self.context.provider_ids.add("provider-a")
+        cfg = ConfigManager({"analyze_select_provider": "provider-a", "tool_timeout_sec": 30, "enable_self_verification": False})
+        recorded_tokens: list[tuple] = []
+
+        class FakeTokenStats:
+            async def record(self, uid, sid, inp, out, src):
+                recorded_tokens.append((uid, sid, inp, out, src))
+
+        reg = ToolRegistry(
+            self.context, cfg, self.runtime, self.file_adapter, self.http_adapter,
+            self.privacy, self.extraction_domain, token_stats=FakeTokenStats(),
+        )
+
+        # Case 1: Modrinth dependencies resolved + judge_with_llm omits `event` kwarg & records token stats
+        async def fake_deps_json(url, timeout, headers=None):
+            if "api.modrinth.com/v2/project/p-iris/version" in url:
+                return [
+                    {
+                        "id": "v2",
+                        "project_id": "p-iris",
+                        "version_number": "1.8.1",
+                        "date_published": "2026-06-01T00:00:00Z",
+                        "loaders": ["neoforge"],
+                        "game_versions": ["1.21.1"],
+                        "changelog": "Fixed Sodium VertexSerializerRegistry incompatibility.",
+                    },
+                    {
+                        "id": "v1",
+                        "project_id": "p-iris",
+                        "version_number": "1.8.0",
+                        "date_published": "2026-05-01T00:00:00Z",
+                        "loaders": ["neoforge"],
+                        "game_versions": ["1.21.1"],
+                        "changelog": "Current.",
+                        "dependencies": [
+                            {"dependency_type": "required", "project_id": "p-sodium"},
+                            {"dependency_type": "incompatible", "project_id": "p-bad"},
+                        ],
+                    },
+                ]
+            if "api.modrinth.com/v2/project/iris" in url:
+                return {"id": "p-iris", "slug": "iris", "title": "Iris", "loaders": ["neoforge"], "game_versions": ["1.21.1"]}
+            if "api.modrinth.com/v2/project/p-sodium" in url:
+                return {"id": "p-sodium", "slug": "sodium"}
+            if "api.modrinth.com/v2/project/p-bad" in url:
+                return {"id": "p-bad", "slug": "badopt"}
+            return []
+
+        async def strict_llm_generate(*, chat_provider_id, system_prompt, prompt):
+            # Must NOT receive stray `event` kwarg (matches AstrBot Context.llm_generate)
+            self.assertIn("badopt", prompt)
+            self.assertIn("incompatible", prompt)
+            return SimpleNamespace(
+                completion_text=json.dumps(
+                    {
+                        "fix_status": "fixed_likely",
+                        "update_recommendation": "recommend_update",
+                        "evidence": [{"evidence_id": "M1", "quote": "Fixed Sodium VertexSerializerRegistry", "why_related": "匹配"}],
+                        "reasoning": "1.8.1 已修复。",
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=SimpleNamespace(input=320, output=45),
+            )
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_deps_json)
+        self.context.llm_generate = strict_llm_generate
+        raw = await reg.tool_check_mod_fix_status(
+            self.event, "VertexSerializerRegistry error", "1.21.1", "neoforge",
+            [{"name": "Iris", "version": "1.8.0", "mod_id": "iris"}],
+        )
+        r0 = json.loads(raw)["results"][0]
+        self.assertEqual({d["project"] for d in r0["current_dependencies"]}, {"sodium", "badopt"})
+        self.assertEqual(len(recorded_tokens), 1)
+        self.assertEqual(recorded_tokens[0][2:], (320, 45, "mod_fix_status"))
+
+        # Case 2: Wrong-MC/loader build detection via unfiltered version fallback
+        async def fake_wrong_build(url, timeout, headers=None):
+            if "api.modrinth.com/v2/project/p-foo/version?" in url:
+                return []
+            if url.endswith("api.modrinth.com/v2/project/p-foo/version"):
+                return [{"id": "vf1", "version_number": "1.0.0-fabric", "game_versions": ["1.20.4"], "loaders": ["fabric"]}]
+            if "api.modrinth.com/v2/project/foomod" in url:
+                return {"id": "p-foo", "slug": "foomod", "title": "FooMod", "loaders": ["neoforge", "fabric"], "game_versions": ["1.20.4", "1.21.1"]}
+            return []
+
+        self.http_adapter.http_get_json = AsyncMock(side_effect=fake_wrong_build)
+        raw_wb = await reg.tool_check_mod_fix_status(
+            self.event, "class load error", "1.21.1", "neoforge",
+            [{"name": "FooMod", "version": "1.0.0-fabric", "mod_id": "foomod"}],
+        )
+        r_wb = json.loads(raw_wb)["results"][0]
+        self.assertIn("wrong_build_detected", r_wb)
+        self.assertEqual(r_wb["wrong_build_detected"]["supported_loaders"], ["fabric"])
+        self.assertIn("不匹配", r_wb["reasoning"])
+
+        # Case 3: Deterministic NETWORK_SEARCH_NOTICE appended even when LLM omits it and Pass-2 is off
+        reg.register_tools()
+        self.context.tool_loop_agent = AsyncMock(
+            return_value=SimpleNamespace(
+                completion_text="核心问题：\n测试。\n\n关键证据：\n- E1: err\n\n解决步骤：\n1. 处理；依据：E1；可逆：备份\n\n补充确认：\n- 无"
+            )
+        )
+        svc = AnalysisService(self.context, cfg, self.runtime, DummyPromptManager(), reg, MetricsService())
+        final_md = await svc.analyze_with_llm(self.event, "latest.log", "C", "ERROR err", [], "provider-a")
+        self.assertIn(NETWORK_SEARCH_NOTICE, final_md)
 
 
 if __name__ == "__main__":

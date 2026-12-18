@@ -10,7 +10,7 @@
 - 三种提取策略（A/B/C）自动选择，避免把整份原始日志全量喂给模型。
 - `C` 策略使用前缀感知、块感知的本地正则去噪，最大限度保留异常链、版本、模组依赖与加载器诊断证据。
 - 内置工具：
-  - `search_mc_sites`（聚合搜索 GitHub Issues、Minecraft Forum、Modrinth）
+  - `search_mc_sites`（聚合搜索 GitHub Issues 与 Modrinth，支持相关性排序、自动放宽关键词及抓取高价值评论）
   - `check_mod_fix_status`（查询嫌疑模组兼容新版 changelog，判断问题是否可能已被修复）
 - 支持三种渲染模式：
   - `html_to_image`（模板渲染）

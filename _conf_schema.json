@@ -145,7 +145,19 @@
     "description": "分析预算 / read_archive_file 最大调用次数",
     "type": "int",
     "default": 1,
-    "hint": "最终分析阶段最多额外读取压缩包内文件的次数；每次只能读取一个文件，设为 0 时同时禁用空壳崩溃报告自动联动读取 latest.log。"
+    "hint": "最终分析阶段最多额外读取压缩包内文件的次数；每次只能读取一个文件（支持可选 keyword 定向检索，误读主文件不扣次数），设为 0 时同时禁用空壳崩溃报告自动联动读取 latest.log。"
+  },
+  "github_token": {
+    "description": "外部工具 / GitHub Token（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "可选（也可通过环境变量 GITHUB_TOKEN 提供）。填写公开只读 Token 后可将 GitHub Issues/Releases 搜索限额从匿名 10 次/分钟提升至 30 次/分钟，REST 提升至 5000 次/小时；留空则使用匿名访问。"
+  },
+  "curseforge_api_key": {
+    "description": "外部工具 / CurseForge API Key（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "可选预留（也可通过环境变量 CURSEFORGE_API_KEY 提供）。填写后 check_mod_fix_status 在 Modrinth 未命中时会自动回退查询 CurseForge 版本与更新日志（覆盖 CurseForge 独占模组）；留空则跳过。"
   },
   "enable_self_verification": {
     "description": "分析预算 / 启用二次证据自审校",
@@ -166,8 +178,8 @@
   "tool_snippet_chars": {
     "description": "分析预算 / 工具结果截断长度",
     "type": "int",
-    "default": 2400,
-    "hint": "工具返回结果在送入模型前会被截断到该字符数。"
+    "default": 4000,
+    "hint": "联网搜索等工具返回结果在送入模型前会被截断到该字符数。"
   },
   "max_input_file_bytes": {
     "description": "文件预算 / 单次文件大小上限",

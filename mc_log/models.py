@@ -128,6 +128,7 @@ class ExtractionResult:
     source_name: str
     strategy: str
     archive_file_map: dict[str, Path] = field(default_factory=dict)
+    auto_linked_files: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -153,9 +154,13 @@ class RunOutcome:
 class ArchiveSessionState:
     file_map: dict[str, Path] = field(default_factory=dict)
     tool_calls: int = 0
+    free_probe_calls: int = 0
     primary_source_name: str = ""
     primary_content: str = ""
+    auto_linked_files: set[str] = field(default_factory=set)
+    github_rate_limited: bool = False
     tool_excerpts: list[tuple[str, str]] = field(default_factory=list)
+    external_tool_excerpts: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass

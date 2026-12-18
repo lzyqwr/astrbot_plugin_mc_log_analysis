@@ -227,7 +227,11 @@ class PluginRuntime:
             f"[mc_log][{run_id}] 已开始写入单次调试日志: path={run_path}, sender={event.get_sender_id()}, "
             f"message_id={getattr(event.message_obj, 'message_id', '')}, file={file_name}, is_archive={is_archive}"
         )
-        logger.info(f"[mc_log][{run_id}] 运行配置快照(脱敏): {sanitizer(json.dumps(cfg.to_dict(), ensure_ascii=False))}")
+        cfg_snapshot = cfg.to_dict()
+        for secret_key in ("github_token", "curseforge_api_key"):
+            if cfg_snapshot.get(secret_key):
+                cfg_snapshot[secret_key] = "<REDACTED>"
+        logger.info(f"[mc_log][{run_id}] 运行配置快照(脱敏): {sanitizer(json.dumps(cfg_snapshot, ensure_ascii=False))}")
         logger.info(
             f"[mc_log][{run_id}] 事件快照: platform={event.get_platform_name()}, sender_name={event.get_sender_name()}, "
             f"sender_id={event.get_sender_id()}, group_id={event.get_group_id()}, session_id={event.get_session_id()}, "
@@ -366,6 +370,85 @@ class PluginRuntime:
             return []
         session = self._archive_sessions.get(key)
         return list(session.tool_excerpts) if session else []
+
+    def record_external_tool_excerpt(self, event, label: str, text: str, max_chars: int = 6000):
+        key = self.event_context_key(event)
+        if not key or not text:
+            return
+        session = self._archive_sessions.get(key, ArchiveSessionState())
+        raw_text = str(text)
+        if len(raw_text) > max_chars:
+            clipped = raw_text[:max_chars].rstrip() + "\n...[外部工具结果已截断]..."
+        else:
+            clipped = raw_text
+        session.external_tool_excerpts.append((str(label), clipped))
+        self._archive_sessions[key] = session
+
+    def get_external_tool_excerpts(self, event) -> list[tuple[str, str]]:
+        key = self.event_context_key(event)
+        if not key:
+            return []
+        session = self._archive_sessions.get(key)
+        return list(session.external_tool_excerpts) if session else []
+
+    def set_active_auto_linked_files(self, event, files: list[str] | set[str]):
+        key = self.event_context_key(event)
+        if not key:
+            return
+        session = self._archive_sessions.get(key, ArchiveSessionState())
+        session.auto_linked_files = {
+            str(f or "").replace("\\", "/").strip().lower()
+            for f in (files or [])
+            if str(f or "").strip()
+        }
+        self._archive_sessions[key] = session
+
+    def get_active_auto_linked_files(self, event) -> set[str]:
+        key = self.event_context_key(event)
+        if not key:
+            return set()
+        session = self._archive_sessions.get(key)
+        return set(session.auto_linked_files) if session else set()
+
+    def is_auto_linked_file(self, event, archive_key: str) -> bool:
+        linked = self.get_active_auto_linked_files(event)
+        if not linked:
+            return False
+        req_norm = str(archive_key or "").replace("\\", "/").strip().lower()
+        return bool(req_norm and req_norm in linked)
+
+    def mark_github_rate_limited(self, event, limited: bool = True):
+        key = self.event_context_key(event)
+        if not key:
+            return
+        session = self._archive_sessions.get(key, ArchiveSessionState())
+        session.github_rate_limited = bool(limited)
+        self._archive_sessions[key] = session
+
+    def is_github_rate_limited(self, event) -> bool:
+        key = self.event_context_key(event)
+        if not key:
+            return False
+        session = self._archive_sessions.get(key)
+        return bool(session and session.github_rate_limited)
+
+    def refund_archive_tool_call(self, event, max_free_probes: int = 2) -> bool:
+        """Refund 1 archive read slot for a 0-hit keyword probe or empty file, capped to avoid probe loops."""
+        key = self.event_context_key(event)
+        if not key:
+            return False
+        session = self._archive_sessions.get(key)
+        if not session or session.tool_calls <= 0:
+            return False
+        if session.free_probe_calls >= max_free_probes:
+            return False
+        session.tool_calls -= 1
+        session.free_probe_calls += 1
+        logger.info(
+            f"[mc_log][tool] read_archive_file 退还空探测额度: used={session.tool_calls}, "
+            f"free_probes={session.free_probe_calls}/{max_free_probes}"
+        )
+        return True
 
     def consume_archive_tool_call(self, event, cfg) -> tuple[bool, str]:
         key = self.event_context_key(event)

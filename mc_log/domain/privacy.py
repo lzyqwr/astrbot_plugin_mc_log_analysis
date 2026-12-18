@@ -94,7 +94,7 @@ PRESERVED_BASENAME_EXT_RE = re.compile(
     re.I,
 )
 SECRET_KV_RE = re.compile(
-    r'(?<![A-Za-z0-9_])((?:"|\')?(?:access[_-]?token|api[_-]?key|secret|password|token|auth[_-]?token)(?:"|\')?)(\s*[:=]\s*)(["\']?)([A-Za-z0-9._\-+/=]{8,})(\3)',
+    r'(?<![A-Za-z0-9_])((?:"|\')?(?:[a-z0-9_-]{1,24}[_-])?(?:access[_-]?token|api[_-]?key|secret|password|token|auth[_-]?token)(?:"|\')?)(\s*[:=]\s*)(["\']?)([A-Za-z0-9._\-+/=$]{8,})(\3)',
     re.I,
 )
 AUTH_HEADER_RE = re.compile(r"(\bAuthorization\b\s*[:=]\s*)(Bearer\s+)?([A-Za-z0-9._\-+/=]{16,})", re.I)
